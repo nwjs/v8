@@ -773,10 +773,6 @@ const AllocateParameters& AllocateParametersOf(const Operator* op) {
 }
 
 AllocationType AllocationTypeOf(const Operator* op) {
-  if (op->opcode() == IrOpcode::kNewDoubleElements ||
-      op->opcode() == IrOpcode::kNewSmiOrObjectElements) {
-    return OpParameter<AllocationType>(op);
-  }
   return AllocateParametersOf(op).allocation_type();
 }
 
@@ -937,6 +933,7 @@ bool operator==(AssertNotNullParameters const& lhs,
   V(ChangeTaggedToUint32, Operator::kNoProperties, 1, 0)                     \
   V(ChangeTaggedToFloat64, Operator::kNoProperties, 1, 0)                    \
   V(ChangeTaggedToTaggedSigned, Operator::kNoProperties, 1, 0)               \
+  V(ChangeTaggedToTaggedPointer, Operator::kNoProperties, 1, 0)              \
   V(ChangeSmiOrHoleToFloat64, Operator::kNoProperties, 1, 0)                 \
   V(ChangeNumberOrHoleToFloat64, Operator::kNoProperties, 1, 0)              \
   V(ChangeFloat64ToTaggedPointer, Operator::kNoProperties, 1, 0)             \
@@ -2501,24 +2498,20 @@ bool operator==(FastApiCallParameters const& lhs,
          lhs.descriptor() == rhs.descriptor();
 }
 
-const Operator* SimplifiedOperatorBuilder::NewDoubleElements(
-    AllocationType allocation) {
-  return zone()->New<Operator1<AllocationType>>(  // --
-      IrOpcode::kNewDoubleElements,               // opcode
-      Operator::kEliminatable,                    // flags
-      "NewDoubleElements",                        // name
-      1, 1, 1, 1, 1, 0,                           // counts
-      allocation);                                // parameter
+const Operator* SimplifiedOperatorBuilder::NewDoubleElements() {
+  return zone()->New<Operator>(      // --
+      IrOpcode::kNewDoubleElements,  // opcode
+      Operator::kEliminatable,       // flags
+      "NewDoubleElements",           // name
+      1, 1, 1, 1, 1, 0);             // counts
 }
 
-const Operator* SimplifiedOperatorBuilder::NewSmiOrObjectElements(
-    AllocationType allocation) {
-  return zone()->New<Operator1<AllocationType>>(  // --
-      IrOpcode::kNewSmiOrObjectElements,          // opcode
-      Operator::kEliminatable,                    // flags
-      "NewSmiOrObjectElements",                   // name
-      1, 1, 1, 1, 1, 0,                           // counts
-      allocation);                                // parameter
+const Operator* SimplifiedOperatorBuilder::NewSmiOrObjectElements() {
+  return zone()->New<Operator>(           // --
+      IrOpcode::kNewSmiOrObjectElements,  // opcode
+      Operator::kEliminatable,            // flags
+      "NewSmiOrObjectElements",           // name
+      1, 1, 1, 1, 1, 0);                  // counts
 }
 
 const Operator* SimplifiedOperatorBuilder::NewArgumentsElements(

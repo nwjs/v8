@@ -1075,6 +1075,7 @@ class V8_EXPORT_PRIVATE SimplifiedOperatorBuilder final
   const Operator* ChangeTaggedToUint32();
   const Operator* ChangeTaggedToFloat64();
   const Operator* ChangeTaggedToTaggedSigned();
+  const Operator* ChangeTaggedToTaggedPointer();
   const Operator* ChangeSmiOrHoleToFloat64();
   const Operator* ChangeNumberOrHoleToFloat64();
   const Operator* ChangeInt31ToTaggedSigned();
@@ -1221,8 +1222,8 @@ class V8_EXPORT_PRIVATE SimplifiedOperatorBuilder final
   const Operator* ArgumentsLength();
   const Operator* RestLength(int formal_parameter_count);
 
-  const Operator* NewDoubleElements(AllocationType);
-  const Operator* NewSmiOrObjectElements(AllocationType);
+  const Operator* NewDoubleElements();
+  const Operator* NewSmiOrObjectElements();
 
   // new-arguments-elements arguments-length
   const Operator* NewArgumentsElements(CreateArgumentsType type,

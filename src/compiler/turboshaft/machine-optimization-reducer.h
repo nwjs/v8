@@ -214,7 +214,6 @@ class MachineOptimizationReducer : public Next {
         case multi(Kind::kSignExtend, Rep::Word32(), Rep::Word64()):
           return __ Word64Constant(int64_t{static_cast<int32_t>(value)});
         case multi(Kind::kZeroExtend, Rep::Word32(), Rep::Word64()):
-        case multi(Kind::kBitcast, Rep::Word32(), Rep::Word64()):
           return __ Word64Constant(uint64_t{static_cast<uint32_t>(value)});
         case multi(Kind::kBitcast, Rep::Word32(), Rep::Float32()):
           return __ Float32Constant(
@@ -343,7 +342,7 @@ class MachineOptimizationReducer : public Next {
       if (input_bitcast->from == to) return input_bitcast->input();
       if (input_bitcast->from == RegisterRepresentation::Word32()) {
         DCHECK_EQ(to, RegisterRepresentation::Word64());
-        return __ BitcastWord32ToWord64(input_bitcast->input());
+        return __ ChangeUint32ToUint64(input_bitcast->input());
       }
       DCHECK(input_bitcast->from == RegisterRepresentation::Word64() &&
              to == RegisterRepresentation::Word32());
@@ -1635,8 +1634,9 @@ class MachineOptimizationReducer : public Next {
       return Next::ReduceWord64AddSub128Binop(al, ah, bl, bh, kind);
     }
 
-#if defined(V8_TARGET_ARCH_X64) || defined(V8_TARGET_ARCH_ARM64) || \
-    defined(V8_TARGET_ARCH_LOONG64) || defined(V8_TARGET_ARCH_MIPS64)
+#if defined(V8_TARGET_ARCH_X64) || defined(V8_TARGET_ARCH_ARM64) ||      \
+    defined(V8_TARGET_ARCH_LOONG64) || defined(V8_TARGET_ARCH_MIPS64) || \
+    defined(V8_TARGET_ARCH_RISCV64)
     if (kind == Word64AddSub128BinopOp::Kind::kAdd) {
       // add128(add128(x, 0, y, 0), z, 0) -> add3(x, y, z)
       if (const Word64AddSub128BinopOp* nested = TryMatchAdd3(al, ah, bh)) {
@@ -1651,7 +1651,8 @@ class MachineOptimizationReducer : public Next {
     // TODO(ryandiaz): sub128(sub128(x, 0, y, 0), z, 0) -> sub2(x, y, z)
     // TODO(ryandiaz): sub128(x, 0, add128(y, 0, z, 0)) -> sub2(x, y, z)
 #endif  // defined(V8_TARGET_ARCH_X64) || defined(V8_TARGET_ARCH_ARM64) ||
-        // defined(V8_TARGET_ARCH_LOONG64) || defined(V8_TARGET_ARCH_MIPS64)
+        // defined(V8_TARGET_ARCH_LOONG64) || defined(V8_TARGET_ARCH_MIPS64) ||
+        // defined(V8_TARGET_ARCH_RISCV64)
     return Next::ReduceWord64AddSub128Binop(al, ah, bl, bh, kind);
   }
 
@@ -2334,11 +2335,15 @@ class MachineOptimizationReducer : public Next {
       break;
     }
 
-    if (!index.valid() && matcher_.Is<ConstantOp>(base_idx)) {
-      const ConstantOp& base = matcher_.Cast<ConstantOp>(base_idx);
-      if (base.kind == any_of(ConstantOp::Kind::kHeapObject,
-                              ConstantOp::Kind::kCompressedHeapObject)) {
-        if (offset == offsetof(HeapObject, map_)) {
+    if (kind.tagged_base && !kind.is_atomic && !index.valid()) {
+      if (const ConstantOp* base = matcher_.TryCast<ConstantOp>(base_idx);
+          base != nullptr &&
+          base->kind == any_of(ConstantOp::Kind::kHeapObject,
+                               ConstantOp::Kind::kCompressedHeapObject)) {
+        if (offset == offsetof(HeapObject, map_) &&
+            loaded_rep == any_of(MemoryRepresentation::TaggedPointer(),
+                                 MemoryRepresentation::AnyTagged())) {
+          DCHECK_EQ(result_rep, RegisterRepresentation::Tagged());
           // Only few loads should be loading the map from a ConstantOp
           // HeapObject, so unparking the JSHeapBroker here rather than before
           // the optimization pass itself it probably more efficient.
@@ -2351,15 +2356,32 @@ class MachineOptimizationReducer : public Next {
           if (broker != nullptr) {
             UnparkedScopeIfNeeded scope(broker);
             AllowHandleDereference allow_handle_dereference;
-            OptionalMapRef map = TryMakeRef(broker, base.handle()->map());
+            OptionalMapRef map = TryMakeRef(broker, base->handle()->map());
             if (MapLoadCanBeConstantFolded(map)) {
               return __ HeapConstant(map->object());
             }
           }
         }
+        if (offset == offsetof(String, length_) &&
+            loaded_rep == MemoryRepresentation::Uint32()) {
+          DCHECK_EQ(result_rep, RegisterRepresentation::Word32());
+          TurboshaftPipelineKind pkind = __ data() -> pipeline_kind();
+          USE(pkind);
+          DCHECK_IMPLIES(pkind != TurboshaftPipelineKind::kCSA &&
+                             pkind != TurboshaftPipelineKind::kTSABuiltin,
+                         broker != nullptr);
+          if (broker != nullptr) {
+            UnparkedScopeIfNeeded scope(broker);
+            AllowHandleDereference allow_handle_dereference;
+            OptionalHeapObjectRef ref = TryMakeRef(broker, base->handle());
+            if (ref.has_value() && ref->IsString()) {
+              return __ Word32Constant(ref->AsString().length());
+            }
+          }
+        }
         // TODO(dmercadier): consider constant-folding other accesses, in
         // particular for constant objects (ie, if
-        // base.handle()->InReadOnlySpace() is true). We have to be a bit
+        // base->handle()->InReadOnlySpace() is true). We have to be a bit
         // careful though, because loading could be invalid (since we could
         // be in unreachable code). (all objects have a map, so loading the map
         // should always be safe, regardless of whether we are generating
@@ -2385,7 +2407,7 @@ class MachineOptimizationReducer : public Next {
   }
 
 #if V8_ENABLE_WEBASSEMBLY
-#ifdef V8_TARGET_ARCH_ARM64
+#if defined(V8_TARGET_ARCH_ARM64) || defined(V8_TARGET_ARCH_LOONG64)
   V<Simd128> REDUCE(Simd128ReplaceLane)(V<Simd128> into, V<Any> new_lane,
                                         Simd128ReplaceLaneOp::Kind kind,
                                         uint8_t lane) {
@@ -2441,7 +2463,9 @@ class MachineOptimizationReducer : public Next {
     }
     goto no_change;
   }
+#endif  // defined(V8_TARGET_ARCH_ARM64) || defined(V8_TARGET_ARCH_LOONG64)
 
+#ifdef V8_TARGET_ARCH_ARM64
   V<Any> REDUCE(Simd128ExtractLane)(V<Simd128> input,
                                     Simd128ExtractLaneOp::Kind kind,
                                     uint8_t lane) {
@@ -2886,8 +2910,7 @@ class MachineOptimizationReducer : public Next {
         // TODO(jkummerow): This doesn't trigger for wasm32 memory operations
         // on 64-bit platforms, because `index_op` is a `Change` (from uint32
         // to uint64) in that case, and that Change's input is the addition
-        // we're looking for. When we fix that, we must also teach the x64
-        // instruction selector to support xchg with index *and* offset.
+        // we're looking for.
         if (binary_op->kind == WordBinopOp::Kind::kAdd &&
             TryAdjustOffset(offset, matcher_.Get(binary_op->right()),
                             *element_scale)) {

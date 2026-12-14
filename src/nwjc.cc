@@ -95,16 +95,16 @@ class SnapshotWriter {
 
 int main(int argc, char** argv) {
   // By default, log code create information in the snapshot.
-  i::v8_flags.log_code = true;
+  i::v8_flags.log_code.Set(true);
 
   // Omit from the snapshot natives for features that can be turned off
   // at runtime.
-  i::v8_flags.harmony_shipping = true;
+  i::v8_flags.harmony_shipping.Set(true);
 
-  i::v8_flags.logfile_per_isolate = false;
+  i::v8_flags.logfile_per_isolate.Set(false);
 
   //i::FLAG_serialize_toplevel = true;
-  i::v8_flags.lazy = false;
+  i::v8_flags.lazy.Set(false);
 
   // Print the usage if an error occurs when parsing the command line
   // flags or if the help flag is set.
