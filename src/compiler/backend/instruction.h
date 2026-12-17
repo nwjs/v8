@@ -1302,7 +1302,7 @@ class V8_EXPORT_PRIVATE Constant final {
   explicit Constant(int32_t v);
   explicit Constant(int64_t v) : type_(kInt64), value_(v) {}
   explicit Constant(float v)
-      : type_(kFloat32), value_(base::bit_cast<int32_t>(v)) {}
+      : type_(kFloat32), value_(base::bit_cast<uint32_t>(v)) {}
   explicit Constant(Float32 v) : type_(kFloat32), value_(v.get_bits()) {}
   explicit Constant(double v)
       : type_(kFloat64), value_(base::bit_cast<int64_t>(v)) {}
@@ -1377,6 +1377,8 @@ class V8_EXPORT_PRIVATE Constant final {
 
   IndirectHandle<HeapObject> ToHeapObject() const;
   IndirectHandle<Code> ToCode() const;
+
+  bool operator==(const Constant&) const = default;
 
  private:
   Type type_;
@@ -2021,6 +2023,9 @@ class V8_EXPORT_PRIVATE InstructionSequence final
     DCHECK(virtual_register >= 0 && virtual_register < next_virtual_register_);
     DCHECK(constants_.find(virtual_register) == constants_.end());
     constants_.emplace(virtual_register, constant);
+  }
+  bool IsConstant(int virtual_register) const {
+    return constants_.find(virtual_register) != constants_.end();
   }
   Constant GetConstant(int virtual_register) const {
     auto it = constants_.find(virtual_register);

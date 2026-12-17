@@ -609,7 +609,7 @@ void WasmTableObject::UpdateDispatchTable(
 
   wasm::WasmImportWrapperCache* cache = wasm::GetWasmImportWrapperCache();
   auto kind = wasm::ImportCallKind::kWasmToCapi;
-  int param_count = static_cast<int>(sig->parameter_count());
+  uint16_t param_count = static_cast<uint16_t>(sig->parameter_count());
 
   std::shared_ptr<wasm::WasmWrapperHandle> wrapper_handle =
       cache->GetCompiled(isolate, {kind, sig, param_count, wasm::kNoSuspend});
@@ -1146,11 +1146,22 @@ int32_t WasmMemoryObject::Grow(Isolate* isolate,
 // static
 DirectHandle<JSArrayBuffer> WasmMemoryObject::GetArrayBuffer(
     Isolate* isolate, DirectHandle<WasmMemoryObject> memory_object) {
-  DirectHandle<JSArrayBuffer> buffer =
-      IsUndefined(memory_object->array_buffer())
-          ? i::WasmMemoryObject::RefreshBuffer(isolate, memory_object,
-                                               memory_object->backing_store())
-          : handle(Cast<JSArrayBuffer>(memory_object->array_buffer()), isolate);
+  DirectHandle<JSArrayBuffer> buffer;
+  if (!TryCast(direct_handle(memory_object->array_buffer(), isolate),
+               &buffer)) {
+    buffer =
+        RefreshBuffer(isolate, memory_object, memory_object->backing_store());
+  } else if (buffer->is_shared() && !buffer->is_resizable_by_js()) {
+    // Shared memories may grow on another thread before this isolate handles
+    // the GROW_SHARED_MEMORY interrupt. Check the backing store's atomic byte
+    // length directly so we never return a stale fixed-length buffer.
+    CppGCManaged<BackingStore>::Ptr backing_store =
+        memory_object->backing_store();
+    if (buffer->byte_length() !=
+        backing_store->byte_length(std::memory_order_seq_cst)) {
+      buffer = RefreshBuffer(isolate, memory_object, std::move(backing_store));
+    }
+  }
 
   DCHECK_EQ(memory_object->backing_store(), buffer->GetBackingStore());
   DCHECK_EQ(memory_object->backing_store()->is_shared(), buffer->is_shared());
@@ -1166,8 +1177,12 @@ DirectHandle<JSArrayBuffer> WasmMemoryObject::ChangeArrayBufferResizability(
   i::DirectHandle<i::JSArrayBuffer> buffer;
   if (TryCast(direct_handle(memory_object->array_buffer(), isolate), &buffer) &&
       buffer->is_resizable_by_js() == new_resizability) {
-    // The existing AB meets the requirement.
-    return buffer;
+    if (!buffer->is_shared() || buffer->is_resizable_by_js() ||
+        buffer->byte_length() == memory_object->backing_store()->byte_length(
+                                     std::memory_order_seq_cst)) {
+      // The existing AB meets the requirement.
+      return buffer;
+    }
   }
 
   CppGCManaged<BackingStore>::Ptr backing_store =
@@ -1812,7 +1827,7 @@ DirectHandle<JSFunction> WasmInternalFunction::GetOrCreateExternal(
   }
 
   // {this} can either be:
-  // - a declared function, i.e. {implicit_arg()} is a WasmTrustedInstanceData,
+  // - a defined function, i.e. {implicit_arg()} is a WasmTrustedInstanceData,
   // - or an imported callable, i.e. {implicit_arg()} is a WasmImportData which
   //   refers to the importing instance.
   // It cannot be a C API function as for those, the external function is set at
@@ -2751,7 +2766,7 @@ void DecodeI64ExceptionValue(DirectHandle<FixedArray> encoded_values,
 bool UseGenericWasmToJSWrapper(wasm::ImportCallKind kind,
                                const wasm::CanonicalSig* sig,
                                wasm::Suspend suspend) {
-  if (kind != wasm::ImportCallKind::kJSFunction) {
+  if (!wasm::IsJSFunctionKind(kind)) {
     return false;
   }
   DCHECK(wasm::IsJSCompatibleSignature(sig));

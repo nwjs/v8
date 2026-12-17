@@ -476,7 +476,7 @@ int LiftoffAssembler::PrepareStackFrame() {
   return offset;
 }
 
-void LiftoffAssembler::CallFrameSetupStub(int declared_function_index) {
+void LiftoffAssembler::CallFrameSetupStub(int defined_function_index) {
 // The standard library used by gcc tryjobs does not consider `std::find` to be
 // `constexpr`, so wrap it in a `#ifdef __clang__` block.
 #ifdef __clang__
@@ -492,7 +492,7 @@ void LiftoffAssembler::CallFrameSetupStub(int declared_function_index) {
   mov(scratch, Operand(StackFrame::TypeToMarker(StackFrame::WASM)));
   PushCommonFrame(scratch);
   LoadConstant(LiftoffRegister(kLiftoffFrameSetupFunctionReg),
-               WasmValue(declared_function_index));
+               WasmValue(defined_function_index));
   CallBuiltin(Builtin::kWasmLiftoffFrameSetup);
 }
 
@@ -581,16 +581,13 @@ void LiftoffAssembler::PatchPrepareStackFrame(
   patching_assembler.PadWithNops();
 
   // If the frame is bigger than the stack, we throw the stack overflow
-  // exception unconditionally. Thereby we can avoid the integer overflow
-  // check in the condition code.
+  // exception unconditionally. Otherwise check that at least {max_stack_space}
+  // bytes remain between {sp} and the real stack limit without 32-bit
+  // wraparound at either end of the address space.
   RecordComment("OOL: stack check for large frame");
   Label continuation;
   if (max_stack_space < v8_flags.stack_size * 1024) {
-    UseScratchRegisterScope temps(this);
-    Register stack_limit = temps.Acquire();
-    LoadStackLimit(stack_limit, StackLimitKind::kRealStackLimit);
-    add(stack_limit, stack_limit, Operand(max_stack_space));
-    cmp(sp, stack_limit);
+    CompareRealStackLimit(max_stack_space);
     b(cs /* higher or same */, &continuation);
   }
 
@@ -657,7 +654,7 @@ bool LiftoffAssembler::NeedsAlignment(ValueKind kind) {
   return kind == kS128 || is_reference(kind);
 }
 
-void LiftoffAssembler::CheckTierUp(int declared_func_index, int budget_used,
+void LiftoffAssembler::CheckTierUp(int defined_func_index, int budget_used,
                                    Label* ool_label,
                                    const FreezeCacheState& frozen) {
   {
@@ -674,7 +671,7 @@ void LiftoffAssembler::CheckTierUp(int declared_func_index, int budget_used,
         FieldMemOperand(instance_data,
                         WasmTrustedInstanceData::kTieringBudgetArrayOffset));
 
-    int budget_arr_offset = kInt32Size * declared_func_index;
+    int budget_arr_offset = kInt32Size * defined_func_index;
     // If the offset cannot be used in the operand directly, add it once to the
     // budget array to avoid doing this multiple times below.
     if (!ImmediateFitsAddrMode2Instruction(budget_arr_offset)) {

@@ -26,6 +26,7 @@
 #include "src/objects/js-array-buffer-inl.h"
 #include "src/objects/map.h"
 #include "src/objects/objects-body-descriptors-inl.h"
+#include "src/objects/script-inl.h"
 #include "src/objects/slots-inl.h"
 #include "src/objects/slots.h"
 #include "src/objects/smi.h"
@@ -86,6 +87,9 @@ int Serializer::TotalAllocationSize() const {
   int sum = 0;
   for (int space = 0; space < kNumberOfSnapshotSpaces; space++) {
     sum += allocation_size_[space];
+  }
+  if (const TrustedSectionSerializer* trusted = trusted_serializer()) {
+    sum += trusted->TotalAllocationSize();
   }
   return sum;
 }
@@ -455,6 +459,15 @@ bool Serializer::SerializeTrustedExport(Tagged<HeapObject> obj) {
   }
   sink_.Put(kTrustedExportRef, "TrustedExportRef");
   sink_.PutUint30(trusted->Export(obj), "TrustedExportIndex");
+  return true;
+}
+
+bool Serializer::SerializeTrustedJSDispatchEntry(JSDispatchHandle handle) {
+  TrustedSectionSerializer* trusted = trusted_serializer();
+  if (!V8_ENABLE_SANDBOX_BOOL || trusted == nullptr) return false;
+  sink_.Put(kTrustedExternalRef, "TrustedExternalRef");
+  sink_.PutUint30(trusted->AddJSDispatchEntry(handle),
+                  "TrustedExternalRefIndex");
   return true;
 }
 
@@ -1006,10 +1019,8 @@ void Serializer::ObjectSerializer::Serialize(SlotType slot_type) {
     return;
   }
   if (InstanceTypeChecker::IsScript(instance_type)) {
-    // Clear cached line ends & compiled lazy function positions.
-    Cast<Script>(object_)->set_line_ends(Smi::zero());
-    Cast<Script>(object_)->set_compiled_lazy_function_positions(
-        ReadOnlyRoots(isolate()).undefined_value());
+    SerializeScript();
+    return;
   }
 
   DCHECK(!IsFreeSpaceOrFiller(*object_));
@@ -1082,6 +1093,57 @@ void Serializer::ObjectSerializer::SerializeContent(Tagged<Map> map, int size) {
   VisitObjectBody(isolate(), map, raw, this);
   // Then output data payload, if any.
   OutputRawData(raw.address() + size);
+}
+
+void Serializer::ObjectSerializer::SerializeScript() {
+  static_assert(std::is_same_v<Script::BodyDescriptor, StructBodyDescriptor>);
+  static_assert(sizeof(Struct) == kTaggedSize);
+  static_assert(sizeof(Tagged_t) == kTaggedSize);
+  static_assert(offsetof(Script, line_ends_) <
+                offsetof(Script, compiled_lazy_function_positions_));
+
+  DisallowGarbageCollection no_gc;
+  Tagged<Script> script = Cast<Script>(*object_);
+  Tagged<Map> map = script->map();
+  int size = script->SizeFromMap(map);
+
+  SnapshotSpace space = GetSnapshotSpace(isolate(), script);
+  SerializePrologue(space, size, map);
+
+  // Serialize the rest of the object, skipping cached line_ends (for non-Wasm
+  // scripts) and compiled_lazy_function_positions without mutating the live
+  // Script.
+  CHECK_EQ(0, bytes_processed_so_far_);
+  bytes_processed_so_far_ = kTaggedSize;
+
+  Address object_start = script.address();
+  ObjectSlot start(object_start + sizeof(Struct));
+  ObjectSlot line_ends_slot(object_start + offsetof(Script, line_ends_));
+  ObjectSlot compile_hints_slot(
+      object_start + offsetof(Script, compiled_lazy_function_positions_));
+  ObjectSlot end(object_start + size);
+
+  if (script->CanHaveLineEnds()) {
+    VisitPointers(script, start, line_ends_slot);
+    OutputRawData(line_ends_slot.address());
+    static constexpr Tagged_t kSmiZero =
+        static_cast<Tagged_t>(Smi::zero().ptr());
+    sink_->Put(FixedRawDataWithSize::Encode(1), "FixedRawData");
+    sink_->PutRaw(reinterpret_cast<const uint8_t*>(&kSmiZero), kTaggedSize,
+                  "ClearedLineEnds");
+    bytes_processed_so_far_ += kTaggedSize;
+    VisitPointers(script, line_ends_slot + 1, compile_hints_slot);
+  } else {
+    VisitPointers(script, start, compile_hints_slot);
+  }
+
+  OutputRawData(compile_hints_slot.address());
+  serializer_->PutRoot(RootIndex::kUndefinedValue);
+  bytes_processed_so_far_ += kTaggedSize;
+
+  VisitPointers(script, compile_hints_slot + 1, end);
+  OutputRawData(end.address());
+  DCHECK_EQ(bytes_processed_so_far_, size);
 }
 
 void Serializer::ObjectSerializer::VisitPointers(Tagged<HeapObject> host,
@@ -1163,7 +1225,11 @@ void Serializer::ObjectSerializer::VisitPointers(Tagged<HeapObject> host,
 
 void Serializer::ObjectSerializer::VisitInstructionStreamPointer(
     Tagged<Code> host, InstructionStreamSlot slot) {
-  DCHECK(!host->has_instruction_stream());
+  // Copies of the interpreter entry trampoline created for profiling have an
+  // on-heap InstructionStream, which is not serialized.
+  CHECK_WITH_MSG(!host->has_instruction_stream(),
+                 "Snapshots cannot contain copies of the interpreter entry "
+                 "trampoline (see --interpreted-frames-native-stack).");
 }
 
 // All of these visitor functions are unreachable since we don't serialize
@@ -1286,9 +1352,8 @@ void Serializer::ObjectSerializer::VisitCppHeapPointer(
   // We serialize the slot as initialized-but-unused slot.  The actual API
   // wrapper serialization is implemented in
   // `ContextSerializer::SerializeApiWrapperFields()`.
-  DCHECK(IsJSApiWrapperObjectMap(object_->map()) || IsNativeContext(*object_) ||
-         IsCppGCManagedBase(*object_) ||
-         IsEmbedderDataArray(*object_));
+  DCHECK(JSObject::MayHaveEmbedderFields(object_->map()) ||
+         IsNativeContext(*object_) || IsCppGCManagedBase(*object_));
   static_assert(kCppHeapPointerSlotSize % kTaggedSize == 0);
   sink_->Put(
       FixedRawDataWithSize::Encode(kCppHeapPointerSlotSize >> kTaggedSizeLog2),
@@ -1372,7 +1437,11 @@ void Serializer::ObjectSerializer::VisitTrustedPointer(
   // Currently we cannot see pending objects here, but we may need to support
   // them in the future. They should already be supported by the deserializer.
   CHECK(!serializer_->SerializePendingObject(*slot_value));
-  sink_->Put(kTrustedPointerPrefix, "TrustedPointer");
+  // Split snapshots serialize exposed trusted objects in the trusted section
+  // and reference them with kTrustedExportRef.
+  if (serializer_->trusted_serializer() == nullptr) {
+    sink_->Put(kTrustedPointerPrefix, "TrustedPointer");
+  }
   serializer_->SerializeObject(slot_value, SlotType::kAnySlot);
 #else
   UNREACHABLE();
@@ -1463,6 +1532,8 @@ void Serializer::ObjectSerializer::VisitJSDispatchTableEntry(
                 kSystemPointerSize);
 #endif  // COMPRESS_POINTERS
   bytes_processed_so_far_ += RoundUp(kJSDispatchHandleSize, kTaggedSize);
+
+  if (serializer_->SerializeTrustedJSDispatchEntry(handle)) return;
 
   auto it = serializer_->dispatch_handle_map_.find(handle);
   if (it == serializer_->dispatch_handle_map_.end()) {

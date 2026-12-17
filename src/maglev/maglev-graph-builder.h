@@ -75,6 +75,20 @@ struct MaglevCallerDetails {
   bool is_small_function;
   float call_frequency;
   InliningTreeDebugInfo* parent_inlining_tree_debug_info;
+
+  void UnwrapArguments() {
+    for (ValueNode*& arg : arguments) {
+      arg = arg->Unwrap();
+    }
+  }
+
+  void CheckArgumentsAreUnwrapped() const {
+#ifdef DEBUG
+    for (ValueNode* arg : arguments) {
+      DCHECK(!arg->is_conversion() && !arg->Is<Identity>());
+    }
+#endif
+  }
 };
 
 struct MaglevCallSiteInfo {
@@ -227,6 +241,10 @@ class MaglevGraphBuilder {
   std::tuple<DeoptFrame*, interpreter::Register, int> GetDeoptFrameForLazyDeopt(
       bool can_throw);
 
+  void OnBeginEagerDeoptFrameScope() {
+    // A cached checkpointed frame does not include this scope.
+    latest_checkpointed_frame_ = nullptr;
+  }
   void OnEndDeoptFrameScope() {
     // We might have cached a checkpointed frame which includes this scope;
     // reset it just in case.
@@ -335,9 +353,9 @@ class MaglevGraphBuilder {
     void MergeDeadInterpreterFrameState(Label* label, unsigned num);
 
    protected:
-    class BorrowParentKnownNodeAspectsAndVOs;
-    void TakeKnownNodeAspectsAndVOsFromParent();
-    void MoveKnownNodeAspectsAndVOsToParent();
+    class BorrowParentKnownNodeAspects;
+    void TakeKnownNodeAspectsFromParent();
+    void MoveKnownNodeAspectsToParent();
 
     MaglevCompilationUnit* compilation_unit() const {
       return builder_->compilation_unit();
@@ -664,7 +682,7 @@ class MaglevGraphBuilder {
   }
 
   enum CheckType GetCheckType(NodeType type) {
-    return reducer_.GetCheckType(type);
+    return MaglevReducer<MaglevGraphBuilder>::GetCheckType(type);
   }
 
   ReduceResult BuildAbort(AbortReason reason) {
@@ -943,7 +961,7 @@ class MaglevGraphBuilder {
       base::FunctionRef<ReduceResult(ValueNode*, ValueNode*)>;
   using GetEagerDeoptScopeCallback = base::FunctionRef<EagerDeoptFrameScope(
       compiler::JSFunctionRef, ValueNode*, ValueNode*, ValueNode*, ValueNode*,
-      ValueNode*, ValueNode*)>;
+      ValueNode*)>;
   using GetLazyDeoptScopeCallback = base::FunctionRef<LazyDeoptFrameScope(
       compiler::JSFunctionRef, ValueNode*, ValueNode*, ValueNode*, ValueNode*,
       ValueNode*, ValueNode*)>;
@@ -1251,7 +1269,9 @@ class MaglevGraphBuilder {
   ReduceResult BuildCheckNotHole(ValueNode* node);
 
   ReduceResult BuildLogicalNot(ValueNode* value);
-  ReduceResult BuildTestUndetectable(ValueNode* value);
+  ReduceResult BuildTestUndetectable(ValueNode* value) {
+    return reducer_.BuildTestUndetectable(value);
+  }
   ReduceResult BuildToNumberOrToNumeric(Object::Conversion mode);
 
   bool IsFieldConstant(ValueNode* object, int offset);
@@ -1261,9 +1281,15 @@ class MaglevGraphBuilder {
   }
 
   ReduceResult BuildLoadMap(ValueNode* object);
+  ReduceResult BuildLoadEnumCache(ValueNode* map);
+  ReduceResult BuildLoadEnumCacheIndices(ValueNode* enum_cache,
+                                         ValueNode* cache_length);
 
   std::optional<ValueNode*> TryBuildLoadTaggedFieldFromAllocation(
       ValueNode* object, int offset);
+  // Returns {node} as an allocation of this graph that nothing else can have
+  // observed or modified yet, or nullptr.
+  InlinedAllocation* TryGetNonEscapingAllocation(ValueNode* node);
   V8_EXPORT_PRIVATE bool TryElideWriteBarrierForAllocation(ValueNode* object,
                                                            ValueNode* value);
   V8_EXPORT_PRIVATE VirtualObject* CreateJSObject(compiler::MapRef map);
@@ -1366,6 +1392,9 @@ class MaglevGraphBuilder {
   MaybeReduceResult TryBuildGetKeyedPropertyWithEnumeratedKey(
       ValueNode* object, const compiler::FeedbackSource& feedback_source,
       const compiler::ProcessedFeedback& processed_feedback);
+  const compiler::ProcessedFeedback& GetFeedbackForKeyedPropertyAccess(
+      const compiler::FeedbackSource& feedback_source,
+      compiler::AccessMode access_mode, ValueNode* key);
   ReduceResult BuildGetKeyedProperty(
       ValueNode* object, const compiler::FeedbackSource& feedback_source,
       const compiler::ProcessedFeedback& processed_feedback);
@@ -1405,6 +1434,8 @@ class MaglevGraphBuilder {
       ValueNode* receiver, ValueNode* lookup_start_object,
       compiler::NameRef name, compiler::PropertyAccessInfo const& access_info,
       compiler::AccessMode access_mode);
+  RootConstant* BuildPropertyTest(
+      compiler::PropertyAccessInfo const& access_info);
   MaybeReduceResult TryBuildPropertyAccess(
       ValueNode* receiver, ValueNode* lookup_start_object,
       compiler::NameRef name, compiler::PropertyAccessInfo const& access_info,
@@ -1468,6 +1499,8 @@ class MaglevGraphBuilder {
       ValueNode* object, ValueNode* index,
       base::Vector<const compiler::MapRef> maps, ElementsKind kind,
       KeyedAccessLoadMode load_mode);
+  ReduceResult BuildEnsureWritableFastElements(ValueNode* object,
+                                               ValueNode* elements);
   MaybeReduceResult TryBuildElementStoreOnJSArrayOrJSObject(
       ValueNode* object, ValueNode* index_object, ValueNode* value,
       base::Vector<const compiler::MapRef> maps, ElementsKind kind,
@@ -1537,7 +1570,6 @@ class MaglevGraphBuilder {
 
   void AddDeoptUse(ValueNode* node);
   void AddMaterializedDeoptUse(ValueNode* node);
-  void AddDeoptUse(VirtualObject* alloc);
 
   void AddDeoptUseToScopeData(const DeoptFrame::FrameData& data);
 
@@ -1567,6 +1599,9 @@ class MaglevGraphBuilder {
   bool CanAllocateSloppyArgumentElements();
   bool CanAllocateInlinedArgumentElements();
 
+  MaybeReduceResult TryBuildInlinedAllocatedClosure(
+      compiler::SharedFunctionInfoRef shared_function_info,
+      compiler::FeedbackCellRef feedback_cell);
   MaybeReduceResult TryBuildInlinedAllocatedContext(
       compiler::MapRef map, int context_length, compiler::ScopeInfoRef scope,
       ValueNode* extension = nullptr);
@@ -1652,6 +1687,10 @@ class MaglevGraphBuilder {
   ReduceResult BuildTaggedEqual(ValueNode* lhs, RootIndex rhs_index) {
     return reducer_.BuildTaggedEqual(lhs, rhs_index);
   }
+  ReduceResult BuildReceiverOrNullOrUndefinedEqual(ValueNode* lhs,
+                                                   ValueNode* rhs) {
+    return reducer_.BuildReceiverOrNullOrUndefinedEqual(lhs, rhs);
+  }
 
   using BranchResult = ::v8::internal::maglev::BranchResult;
   using BranchType = ::v8::internal::maglev::BranchType;
@@ -1736,7 +1775,9 @@ class MaglevGraphBuilder {
                                           ValueNode* node);
   template <typename BranchBuilderT>
   BranchResult BuildBranchIfReferenceEqual(BranchBuilderT& builder,
-                                           ValueNode* lhs, ValueNode* rhs);
+                                           ValueNode* lhs, ValueNode* rhs) {
+    return reducer_.BuildBranchIfReferenceEqual(builder, lhs, rhs);
+  }
   template <typename BranchBuilderT>
   BranchResult BuildBranchIfInt32Compare(BranchBuilderT& builder, Operation op,
                                          ValueNode* lhs, ValueNode* rhs);
@@ -2029,6 +2070,12 @@ class MaglevGraphBuilder {
   ZoneMap<int, ContextScopeInfo> dead_scope_infos_;
 
   bool is_resumable_function_ = false;
+  // True if a resumable function may change its current context.
+  bool resumable_context_may_change_ = true;
+  // True if suspends after the initial yield of a generator may skip storing
+  // parameters that are never assigned.
+  bool can_skip_unassigned_param_stores_ = false;
+  void AnalyzeResumableFunction();
 
   // When set, inline only small functions.
   bool only_inline_small_ = false;

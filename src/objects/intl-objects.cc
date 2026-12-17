@@ -13,9 +13,12 @@
 #include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_set.h"
 #include "src/api/api-inl.h"
 #include "src/base/compiler-specific.h"
+#include "src/base/lazy-instance.h"
 #include "src/base/logging.h"
+#include "src/base/platform/mutex.h"
 #include "src/base/strings.h"
 #include "src/common/globals.h"
 #include "src/date/date.h"
@@ -1380,6 +1383,21 @@ bool CollatorAllowsFastComparison(const icu::Collator& icu_collator) {
   ucol_getRules(icu_collator.toUCollator(), &rules_length);
   if (rules_length != 0) return false;
 
+  // The tailored set and contractions/expansions depend only on the immutable
+  // ICU collation data for this valid locale (since collation keyword and
+  // rules are empty). Cache verified locale names so we don't re-enumerate the
+  // entire ICU collation trie on every comparison.
+  static base::LazyMutex verified_locales_mutex = LAZY_MUTEX_INITIALIZER;
+  static base::LeakyObject<absl::flat_hash_set<std::string>> verified_locales;
+  const bool can_cache_locale = !icu_locale.isBogus();
+  const std::string_view locale_name =
+      can_cache_locale ? std::string_view(icu_locale.getName())
+                       : std::string_view{};
+  if (can_cache_locale) {
+    base::MutexGuard guard(verified_locales_mutex.Pointer());
+    if (verified_locales.get()->contains(locale_name)) return true;
+  }
+
   USet* tailored_set = ucol_getTailoredSet(icu_collator.toUCollator(), &status);
   DCHECK(U_SUCCESS(status));
   if (USetContainsAllAsciiItem(tailored_set)) return false;
@@ -1395,6 +1413,11 @@ bool CollatorAllowsFastComparison(const icu::Collator& icu_collator) {
   DCHECK(U_SUCCESS(status));
   uset_close(contractions);
   uset_close(expansions);
+
+  if (can_cache_locale) {
+    base::MutexGuard guard(verified_locales_mutex.Pointer());
+    verified_locales.get()->emplace(locale_name);
+  }
 
   return true;
 }
@@ -2600,8 +2623,9 @@ std::map<std::string, std::string> LookupAndValidateUnicodeExtensions(
 std::string LookupMatcher(Isolate* isolate,
                           const std::set<std::string>& available_locales,
                           const std::vector<std::string>& requested_locales) {
+  // The lookup matcher omits materializing the result record.
+
   // 1. Let result be a new Record.
-  std::string result;
 
   // 2. For each element locale of requestedLocales in List order, do
   for (const std::string& locale : requested_locales) {
@@ -2657,15 +2681,20 @@ std::string LookupMatcher(Isolate* isolate,
 //
 // https://tc39.es/ecma402/#sec-resolvelocale
 Maybe<Intl::ResolvedLocale> Intl::ResolveLocale(
-    Isolate* isolate, const std::set<std::string>& available_locales,
+    Isolate* isolate, AvailableLocalesGetter get_available_locales,
     const std::vector<std::string>& requested_locales, MatcherOption matcher,
     const std::set<std::string>& relevant_extension_keys) {
+  DCHECK_NOT_NULL(get_available_locales);
   std::string locale;
   if (matcher == Intl::MatcherOption::kBestFit &&
       v8_flags.harmony_intl_best_fit_matcher) {
-    locale = BestFitMatcher(isolate, available_locales, requested_locales);
+    locale =
+        BestFitMatcher(isolate, get_available_locales(), requested_locales);
+  } else if (requested_locales.empty()) {
+    // LookupMatcher returns DefaultLocale() for an empty list.
+    locale = isolate->DefaultLocale();
   } else {
-    locale = LookupMatcher(isolate, available_locales, requested_locales);
+    locale = LookupMatcher(isolate, get_available_locales(), requested_locales);
   }
 
   Maybe<icu::Locale> maybe_icu_locale = CreateICULocale(locale);

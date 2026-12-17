@@ -130,7 +130,6 @@ RUNTIME_FUNCTION(Runtime_ClearMegamorphicStubCache) {
   isolate->load_stub_cache()->Clear();
   isolate->store_stub_cache()->Clear();
   isolate->define_own_stub_cache()->Clear();
-  isolate->has_stub_cache()->Clear();
   return ReadOnlyRoots(isolate).undefined_value();
 }
 
@@ -197,14 +196,9 @@ RUNTIME_FUNCTION(Runtime_ConstructInternalizedString) {
       isolate->factory()->InternalizeString(string);
   // The argument was either already an internalized string or it is now a thin
   // string to an internalized string.
-  // For shared strings, one of the following happens:
-  // 1) With `--shared-string-table` the string is inserted into the
-  //    `StringForwardingTable` to reduce the overhead of repeated
-  //    internalization.
-  // 2) Without `--shared-string-table` the original string gets copied on each
-  //    internalization inte the unshared heap and from there it needs to be
-  //    internalized each time.
-  // In either case, the input shared string does not change its shape on
+  // For shared strings, the original string gets copied on each internalization
+  // into the unshared heap and from there it needs to be internalized each
+  // time, so the input shared string does not change its shape on
   // internalization.
   CHECK(IsInternalizedString(*string) ||
         (IsThinString(*string) &&
@@ -288,12 +282,23 @@ RUNTIME_FUNCTION(Runtime_DeoptimizeNow) {
 }
 
 RUNTIME_FUNCTION(Runtime_LeakHole) {
-  HandleScope scope(isolate);
+  SealHandleScope shs(isolate);
+  CHECK_UNLESS_FUZZING(args.length() <= 1);
 
-  // TODO(chromium:1445008): once we have multiple different hole values, we
-  // could make this function take a number as argument and return the nth hole
-  // value, or a random hole if the argument is undefined.
-  return ReadOnlyRoots(isolate).the_hole_value();
+  static constexpr RootIndex kHoleRoots[] = {
+#define HOLE_ROOT(Name, name, Root) RootIndex::k##Root,
+      HOLE_LIST(HOLE_ROOT)
+#undef HOLE_ROOT
+  };
+  static_assert(kHoleRoots[0] == RootIndex::kTheHoleValue);
+
+  uint32_t index = 0;
+  if (args.length() == 1 && !IsUndefined(args[0])) {
+    CHECK_UNLESS_FUZZING(Object::ToUint32(args[0], &index));
+    CHECK_UNLESS_FUZZING(index < arraysize(kHoleRoots));
+  }
+
+  return ReadOnlyRoots(isolate).object_at(kHoleRoots[index]);
 }
 
 RUNTIME_FUNCTION(Runtime_RunningInSimulator) {
@@ -940,7 +945,8 @@ RUNTIME_FUNCTION(Runtime_GetOptimizationStatus) {
     status |= static_cast<int>(OptimizationStatus::kNeverOptimize);
   }
   if (v8_flags.deopt_every_n_times || v8_flags.stress_flush_code ||
-      v8_flags.gc_interval > 0 || v8_flags.random_gc_interval > 0) {
+      v8_flags.gc_interval > 0 || v8_flags.random_gc_interval > 0 ||
+      v8_flags.stress_concurrent_allocation) {
     status |= static_cast<int>(OptimizationStatus::kMaybeDeopted);
   }
   if (v8_flags.optimize_on_next_call_optimizes_to_maglev) {
@@ -1117,7 +1123,7 @@ void call_as_function(const v8::FunctionCallbackInfo<v8::Value>& info) {
   v8::Isolate* isolate = info.GetIsolate();
   auto context = isolate->GetCurrentContext();
   auto global = context->Global();
-  auto target_function_name = info.DataV2().As<v8::Value>().As<v8::String>();
+  auto target_function_name = info.Data().As<v8::Value>().As<v8::String>();
   v8::Local<v8::Function> target;
   {
     Local<Value> result;

@@ -9,6 +9,7 @@
 #include "src/maglev/maglev-interpreter-frame-state.h"
 #include "src/maglev/maglev-ir-inl.h"
 #include "src/maglev/maglev-ir.h"
+#include "src/maglev/maglev-known-node-aspects.h"
 #include "src/maglev/maglev-tracer.h"
 
 namespace v8::internal::maglev {
@@ -33,7 +34,7 @@ void RegisterIfLabelled(Graph* graph, NodeBase* node) {
 void RegisterClonedNode(Graph* graph, NodeBase* clone, const NodeBase* src) {
   if (graph->has_graph_labeller()) {
     graph->graph_labeller()->RegisterNode(
-        clone, &graph->graph_labeller()->GetNodeProvenance(src));
+        clone, graph->graph_labeller()->GetNodeProvenance(src));
   }
   // Register the cloned deopt top frame(s) so passes walking the graph's frame
   // sets (e.g. RecomputePhiUseHintsProcessor) see the peeled iteration.
@@ -54,12 +55,10 @@ int LoopHeaderBytecodeOffset(BasicBlock* block) {
 
 // Bumps `node`'s deopt-use counter the same way the graph builder does when
 // it stores a ValueNode into a deopt frame.
-ValueNode* RemapAndAddDeoptUse(const ValueMap& vmap, ValueNode* v,
-                               const VirtualObjectList& virtual_objects) {
+ValueNode* RemapAndAddDeoptUse(const ValueMap& vmap, ValueNode* v) {
   ValueNode* mapped = Remap(vmap, v);
   if (mapped == nullptr) return nullptr;
-  if (mapped->template Is<VirtualObject>()) return mapped;
-  mapped->AddDeoptUse(virtual_objects);
+  mapped->AddDeoptUse();
   return mapped;
 }
 
@@ -71,35 +70,28 @@ ValueNode* RemapAndAddDeoptUse(const ValueMap& vmap, ValueNode* v,
 DeoptFrame* CloneDeoptFrame(DeoptFrame* src, const ValueMap& vmap, Zone* zone) {
   if (src == nullptr) return nullptr;
   DeoptFrame* parent_clone = CloneDeoptFrame(src->parent(), vmap, zone);
-  VirtualObjectList remapped_vos =
-      parent_clone ? parent_clone->GetVirtualObjects() : VirtualObjectList();
   switch (src->type()) {
     case DeoptFrame::FrameType::kInterpretedFrame: {
       auto& f = src->as_interpreted();
       const MaglevCompilationUnit& info = f.unit();
-      VirtualObject* lvo = f.last_virtual_object();
-      if (lvo != nullptr) {
-        lvo = Remap(vmap, lvo)->Cast<VirtualObject>();
-      }
-      VirtualObjectList frame_vos(lvo);
       auto* new_fs = zone->New<CompactInterpreterFrameState>(
           info, f.frame_state()->liveness());
       new_fs->ForEachValue(
           info, [&](ValueNode*& dst, interpreter::Register reg) {
             ValueNode* src_val = f.frame_state()->GetValueOf(reg, info);
-            dst = RemapAndAddDeoptUse(vmap, src_val, frame_vos);
+            dst = RemapAndAddDeoptUse(vmap, src_val);
           });
-      ValueNode* closure = RemapAndAddDeoptUse(vmap, f.closure(), frame_vos);
+      ValueNode* closure = RemapAndAddDeoptUse(vmap, f.closure());
       return zone->New<InterpretedDeoptFrame>(
-          info, new_fs, closure, lvo, f.bytecode_position(),
-          f.source_position(), parent_clone);
+          info, new_fs, closure, f.bytecode_position(), f.source_position(),
+          parent_clone);
     }
     case DeoptFrame::FrameType::kInlinedArgumentsFrame: {
       auto& f = src->as_inlined_arguments();
-      ValueNode* closure = RemapAndAddDeoptUse(vmap, f.closure(), remapped_vos);
+      ValueNode* closure = RemapAndAddDeoptUse(vmap, f.closure());
       ValueNode** args = zone->AllocateArray<ValueNode*>(f.arguments().size());
       for (size_t i = 0; i < f.arguments().size(); ++i) {
-        args[i] = RemapAndAddDeoptUse(vmap, f.arguments()[i], remapped_vos);
+        args[i] = RemapAndAddDeoptUse(vmap, f.arguments()[i]);
       }
       return zone->New<InlinedArgumentsDeoptFrame>(
           f.unit(), f.bytecode_position(), closure,
@@ -109,23 +101,22 @@ DeoptFrame* CloneDeoptFrame(DeoptFrame* src, const ValueMap& vmap, Zone* zone) {
       auto& f = src->as_construct_stub();
       return zone->New<ConstructInvokeStubDeoptFrame>(
           f.unit(), f.source_position(),
-          RemapAndAddDeoptUse(vmap, f.receiver(), remapped_vos),
-          RemapAndAddDeoptUse(vmap, f.context(), remapped_vos), parent_clone);
+          RemapAndAddDeoptUse(vmap, f.receiver()),
+          RemapAndAddDeoptUse(vmap, f.context()), parent_clone);
     }
     case DeoptFrame::FrameType::kBuiltinContinuationFrame: {
       auto& f = src->as_builtin_continuation();
       ValueNode** params =
           zone->AllocateArray<ValueNode*>(f.parameters().size());
       for (size_t i = 0; i < f.parameters().size(); ++i) {
-        params[i] = RemapAndAddDeoptUse(vmap, f.parameters()[i], remapped_vos);
+        params[i] = RemapAndAddDeoptUse(vmap, f.parameters()[i]);
       }
       compiler::OptionalJSFunctionRef js_target;
       if (f.is_javascript()) js_target = f.javascript_target();
       return zone->New<BuiltinContinuationDeoptFrame>(
           f.builtin_id(),
           base::Vector<ValueNode*>(params, f.parameters().size()),
-          RemapAndAddDeoptUse(vmap, f.context(), remapped_vos), js_target,
-          parent_clone);
+          RemapAndAddDeoptUse(vmap, f.context()), js_target, parent_clone);
     }
   }
   UNREACHABLE();
@@ -291,6 +282,9 @@ void RetargetControlSuccessors(ControlNode* control, BasicBlock* from,
 void MaglevLoopPeeler::ResolveLoopHeader() {
   for (BasicBlock* block : graph_->blocks()) {
     if (!block->is_loop()) continue;
+    if (!block->is_dead() && !block->state()->is_resumable_loop()) {
+      loop_headers_.push_back(block);
+    }
     int header_offset = LoopHeaderBytecodeOffset(block);
     const MaglevCompilationUnit& unit = block->state()->unit();
     auto it = std::find_if(
@@ -444,24 +438,22 @@ std::optional<MaglevLoopPeeler::LoopInfo> MaglevLoopPeeler::BuildLoopInfo(
   return loop;
 }
 
-bool MaglevLoopPeeler::IsCloneable(const LoopInfo& loop) const {
+bool MaglevLoopPeeler::IsCloneable(LoopInfo& loop) const {
   int header_offset = LoopHeaderBytecodeOffset(loop.header());
   DCHECK(!loop.preheader->control_node()->Is<BranchControlNode>() &&
          !loop.preheader->control_node()->Is<Switch>());
   DCHECK(loop.preheader->control_node()->Is<Jump>() ||
          loop.preheader->control_node()->Is<CheckpointedJump>());
 
-
   // Collect every value defined in the loop body so the walk further below can
   // reject any body value that is used outside the body (peeling would break
-  // its dominance on the body-skipped path).
-  // TODO(victorgomes): Is this whole collecting body value nodes needed? Add a
-  // test to cover these cases.
-  ZoneAbslFlatHashSet<ValueNode*> body_values(zone());
+  // its dominance on the body-skipped path), and so PeelLoop can prune them
+  // from other loops' saved backedge KNAs.
+  DCHECK(loop.body_values.empty());
   for (BasicBlock* block : loop.body) {
     if (!block->is_loop() && block->has_phi()) {
       for (Phi* phi : *block->phis()) {
-        body_values.insert(phi);
+        loop.body_values.insert(phi);
       }
     }
     for (Node* node : block->nodes()) {
@@ -486,7 +478,7 @@ bool MaglevLoopPeeler::IsCloneable(const LoopInfo& loop) const {
                             << "untrackable side state)");
         return false;
       }
-      if (auto* v = node->TryCast<ValueNode>()) body_values.insert(v);
+      if (auto* v = node->TryCast<ValueNode>()) loop.body_values.insert(v);
     }
     ControlNode* control = block->control_node();
     if (block == loop.backedge()) {
@@ -521,9 +513,11 @@ bool MaglevLoopPeeler::IsCloneable(const LoopInfo& loop) const {
   // peeler rewires their downstream uses to the matching PEM phi.
   // Follow-up work: we could use Identities to relax this invariant and
   // avoid iterating the entire graph.
+  if (loop.body_values.empty()) return true;
   auto is_body_value = [&](ValueNode* in) -> bool {
     if (in == nullptr) return false;
-    return body_values.contains(in);
+    return loop.body_values.contains(in) ||
+           loop.body_values.contains(in->UnwrapAliases());
   };
   for (BasicBlock* b : graph_->blocks()) {
     DCHECK_NOT_NULL(b);
@@ -656,6 +650,9 @@ void MaglevLoopPeeler::PeelLoop(const LoopInfo& loop) {
     graph_->RemoveUnreachableBlocks();
   }
 
+  for (ValueNode* v : loop.body_values) {
+    peeled_body_values_.emplace(v, loop.header());
+  }
   loop.header()->state()->set_is_loop_with_peeled_iteration();
   TRACE_PEEL_PEELED("@" << LoopHeaderBytecodeOffset(loop.header())
                         << ": peeled (body=" << loop.body.size()
@@ -746,7 +743,7 @@ void MaglevLoopPeeler::CloneBodySubgraph(PeelContext& ctx) {
       if (node->Is<Identity>()) {
         ValueNode* identity = node->Cast<ValueNode>();
         ctx.value_map[identity] =
-            Remap(ctx.value_map, identity->UnwrapIdentities());
+            Remap(ctx.value_map, identity->UnwrapAliases());
         continue;
       }
       Node* cloned = CloneNodeWithRemap(node, ctx.value_map, zone());
@@ -1062,24 +1059,14 @@ void MaglevLoopPeeler::CloneLoopBodyControl(PeelContext& ctx) {
     ControlNode* cloned_control = nullptr;
 
     if (block == ctx.loop.backedge()) {
-      // Back-edge: original is JumpLoop. Replace with a CheckpointedJump (not a
-      // plain Jump) targeting the original loop header directly at predecessor
-      // slot 0 (the forward pre-header slot). The header's pre-header phi
-      // inputs get rewired below to consume the cloned-backedge values. It must
-      // stay checkpointed: JumpLoop carries a deopt checkpoint that phi
-      // untagging depends on -- MaglevPhiRepresentationSelector hoists loop-phi
-      // untagging onto the forward predecessor and unconditionally casts its
-      // control node to CheckpointedJump. Clone the JumpLoop's checkpoint frame
-      // (remapped to the peeled values) into the new node.
-      JumpLoop* orig = control->Cast<JumpLoop>();
+      // Back-edge: original is JumpLoop. Replace with a plain Jump targeting
+      // the original loop header directly at predecessor slot 0 (the forward
+      // pre-header slot). The header's pre-header phi inputs get rewired below
+      // to consume the cloned-backedge values.
       BasicBlockRef* ref = zone()->New<BasicBlockRef>();
-      CheckpointedJump* jump = NodeBase::New<CheckpointedJump>(zone(), 0, ref);
+      Jump* jump = NodeBase::New<Jump>(zone(), 0, ref);
       ref->Bind(ctx.loop.header());
       jump->set_predecessor_id(0);
-      DeoptFrame* top = CloneDeoptFrame(&orig->eager_deopt_info()->top_frame(),
-                                        ctx.value_map, zone());
-      jump->SetEagerDeoptInfo(zone(), top,
-                              orig->eager_deopt_info()->feedback_to_update());
       cloned_control = jump;
     } else {
       cloned_control = clone_control_and_remap_inputs(control);
@@ -1358,6 +1345,27 @@ void MaglevLoopPeeler::RewireDownstreamPhiRefs(PeelContext& ctx) {
   }
 }
 
+// Before peeling, any path exiting an inner loop had to enter its body first.
+// After peeling, the cloned first iteration can exit straight to the PEM
+// without entering the remaining loop body, so non-header values defined in
+// that body no longer dominate code after the loop. Remove them from other
+// loops' saved backedge KNAs.
+void MaglevLoopPeeler::RemovePeeledBodyValuesFromBackedgeKNAs() {
+  if (peeled_body_values_.empty() || loop_headers_.size() <= 1) return;
+  // TODO(victorgomes): Only loops whose backedge is dominated by a peeled
+  // loop's header can reference that loop's body values in their backedge KNA.
+  for (BasicBlock* block : loop_headers_) {
+    if (block->is_dead() || !block->is_loop()) continue;
+    block->state()
+        ->AsLoopHeader()
+        ->backedge_known_node_aspects()
+        ->RemoveBackedgeNodesIf([&](ValueNode* node) {
+          auto it = peeled_body_values_.find(node);
+          return it != peeled_body_values_.end() && it->second != block;
+        });
+  }
+}
+
 // Splice cloned body / edge-splits / PEM into graph_->blocks().
 // Cloned body and cloned_es blocks go immediately before the original
 // loop header. Freshly-allocated original_es and the PEM go before the
@@ -1434,6 +1442,10 @@ bool MaglevLoopPeeler::Run() {
     if (!IsCloneable(*loop)) continue;
     PeelLoop(*loop);
     mutated = true;
+  }
+
+  if (mutated) {
+    RemovePeeledBodyValuesFromBackedgeKNAs();
   }
   return mutated;
 }

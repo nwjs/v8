@@ -84,7 +84,6 @@
 #include "src/heap/marking-barrier.h"
 #include "src/heap/marking-state-inl.h"
 #include "src/heap/marking-state.h"
-#include "src/heap/memory-balancer.h"
 #include "src/heap/memory-chunk-layout.h"
 #include "src/heap/memory-measurement.h"
 #include "src/heap/memory-pool.h"
@@ -132,6 +131,7 @@
 #include "src/objects/visitors.h"
 #include "src/profiler/heap-profiler.h"
 #include "src/regexp/regexp.h"
+#include "src/sandbox/testing.h"
 #include "src/snapshot/embedded/embedded-data.h"
 #include "src/snapshot/serializer-deserializer.h"
 #include "src/snapshot/snapshot.h"
@@ -428,10 +428,16 @@ size_t Heap::OldGenerationCapacity() const {
   size_t total = 0;
   for (PagedSpace* space = spaces.Next(); space != nullptr;
        space = spaces.Next()) {
+    // On client isolate, the shared spaces will be nullptr.
+    DCHECK_IMPLIES(IsAnyWritableSharedSpace(space->identity()),
+                   isolate()->is_shared_space_isolate());
     total += space->Capacity();
   }
   if (shared_lo_space_) {
-    total += shared_lo_space_->SizeOfObjects();
+    DCHECK(isolate()->is_shared_space_isolate());
+    DCHECK_NOT_NULL(shared_trusted_lo_space_);
+    total += shared_lo_space_->SizeOfObjects() +
+             shared_trusted_lo_space_->SizeOfObjects();
   }
   return total + lo_space_->SizeOfObjects() + code_lo_space_->SizeOfObjects() +
          trusted_lo_space_->SizeOfObjects();
@@ -444,10 +450,15 @@ size_t Heap::CommittedOldGenerationMemory() {
   size_t total = 0;
   for (PagedSpace* space = spaces.Next(); space != nullptr;
        space = spaces.Next()) {
+    // On client isolate, the shared spaces will be nullptr.
+    DCHECK_IMPLIES(IsAnyWritableSharedSpace(space->identity()),
+                   isolate()->is_shared_space_isolate());
     total += space->CommittedMemory();
   }
   if (shared_lo_space_) {
-    total += shared_lo_space_->Size();
+    DCHECK(isolate()->is_shared_space_isolate());
+    DCHECK_NOT_NULL(shared_trusted_lo_space_);
+    total += shared_lo_space_->Size() + shared_trusted_lo_space_->Size();
   }
   return total + lo_space_->Size() + code_lo_space_->Size() +
          trusted_lo_space_->Size();
@@ -970,6 +981,7 @@ void Heap::GarbageCollectionPrologueInSafepoint(GarbageCollector collector) {
 #endif  // VERIFY_HEAP
   isolate_->allocation_site_cache()->Clear();
   gc_count_ = GCEpoch(gc_count_.value() + 1);
+  ++stress_compaction_gc_count_;
   new_space_allocation_counter_ = NewSpaceAllocationCounter();
   // We provide a fallback for the case when the page pool timeout is disabled.
   // This is to prevent unbounded growth of the pool for the non-default
@@ -1117,6 +1129,9 @@ void Heap::GarbageCollectionEpilogueInSafepoint(GarbageCollector collector) {
     if (v8_flags.stress_marking > 0) {
       stress_marking_percentage_ = NextStressMarkingLimit();
     }
+#if V8_ENABLE_WEBASSEMBLY
+    isolate_->ReleaseWasmLiftoffContext();
+#endif
     // Discard memory if the GC was requested to reduce memory.
     if (ShouldReduceMemory()) {
       memory_allocator_->ReleasePooledChunksImmediately();
@@ -1783,11 +1798,6 @@ int Heap::NotifyContextDisposed(bool has_dependent_context) {
   // survival rate of the next one.
   high_young_generation_survival_rate_ = false;
   if (!has_dependent_context) {
-    tracer()->ResetSurvivalEvents();
-    if (!initial_size_overwritten_) {
-      DCHECK_IMPLIES(initial_size_overwritten_, !configured_);
-      limits()->ResetAllocationLimit();
-    }
     if (memory_reducer_) {
       memory_reducer_->NotifyPossibleGarbage();
     }
@@ -2003,10 +2013,8 @@ void CopyOrMoveRangeImpl(Heap* heap, Tagged<HeapObject> dst_object,
   // on.
   DCHECK_IMPLIES(heap->sweeper()->IsIteratingPromotedPages(),
                  v8_flags.minor_ms);
-  // Ensure that checking IsMarking() flag on the page is enough.
-  DCHECK_IMPLIES(!dst_chunk->IsMarking(),
-                 !heap->incremental_marking()->IsMarking());
-  if (v8_flags.concurrent_marking && dst_chunk->IsMarking()) {
+  if (v8_flags.concurrent_marking &&
+      WriteBarrier::IsMarking(heap->isolate(), dst_object)) {
     atomic_op(dst_slot, dst_end, src_slot, len);
   } else if (v8_flags.minor_ms && heap->sweeper()->IsIteratingPromotedPages()) {
     atomic_op(dst_slot, dst_end, src_slot, len);
@@ -2172,9 +2180,6 @@ void Heap::UpdateSurvivalStatistics(int start_new_space_size) {
   new_space_surviving_rate_ =
       (static_cast<double>(new_space_surviving_object_size_) /
        static_cast<double>(start_new_space_size) * 100);
-
-  double survival_rate = promotion_ratio_ + new_space_surviving_rate_;
-  tracer()->AddSurvivalRatio(survival_rate);
 }
 
 void Heap::UpdateHighYoungGenerationSurvivalRate(size_t survived_bytes) {
@@ -2214,14 +2219,12 @@ void ClearStubCaches(Isolate* isolate) {
   isolate->load_stub_cache()->Clear();
   isolate->store_stub_cache()->Clear();
   isolate->define_own_stub_cache()->Clear();
-  isolate->has_stub_cache()->Clear();
 
   if (isolate->is_shared_space_isolate()) {
     isolate->global_safepoint()->IterateClientIsolates([](Isolate* client) {
       client->load_stub_cache()->Clear();
       client->store_stub_cache()->Clear();
       client->define_own_stub_cache()->Clear();
-      client->has_stub_cache()->Clear();
     });
   }
 }
@@ -2251,8 +2254,6 @@ void Heap::PerformGarbageCollection(GarbageCollector collector,
     DCHECK_EQ(GarbageCollector::MARK_COMPACTOR, collector);
     CompleteSweepingFull(CompleteSweepingReason::kMajorGC);
   }
-
-  const base::TimeTicks atomic_pause_start_time = base::TimeTicks::Now();
 
   std::optional<SafepointScope> safepoint_scope;
   {
@@ -2292,7 +2293,7 @@ void Heap::PerformGarbageCollection(GarbageCollector collector,
     young_pending_allocations_->ResetVersion();
   }
 
-  tracer()->StartInSafepoint(atomic_pause_start_time);
+  tracer()->StartInSafepoint();
 
   GarbageCollectionPrologueInSafepoint(collector);
 
@@ -2315,11 +2316,6 @@ void Heap::PerformGarbageCollection(GarbageCollector collector,
   }
 
   UpdateSurvivalStatistics(static_cast<int>(start_young_generation_size));
-  if (!initial_size_overwritten_ && tracer()->SurvivalEventsRecorded()) {
-    base::MutexGuard guard(old_space()->mutex());
-    limits()->ShrinkAllocationLimitIfNotConfigured(OldGenerationConsumedBytes(),
-                                                   GlobalConsumedBytes());
-  }
 
   isolate_->counters()->objs_since_last_young()->Set(0);
 
@@ -2514,15 +2510,8 @@ void Heap::EnsureSweepingCompletedForObject(Tagged<HeapObject> object) {
 
 void Heap::RecomputeLimits(GarbageCollector collector) {
   if (collector == GarbageCollector::MARK_COMPACTOR) {
-    const LimitsComputationResult new_limits = limits()->UpdateAllocationLimits(
-        CurrentHeapGrowingMode(), {}, "RecomputeLimitsAfterMajorGC");
-
-    if (v8_flags.memory_balancer) {
-      // Now recompute the new allocation limit.
-      mb_->RecomputeLimits(new_limits.global_allocation_limit -
-                               new_limits.old_generation_allocation_limit,
-                           base::TimeTicks::Now());
-    }
+    limits()->UpdateAllocationLimits(CurrentHeapGrowingMode(), {},
+                                     "RecomputeLimitsAfterMajorGC");
   } else if (v8_flags.scavenger_updates_allocation_limit &&
              IsYoungGenerationCollector(collector) &&
              HasLowYoungGenerationAllocationRate() &&
@@ -2989,6 +2978,12 @@ bool Heap::CanMoveObjectStart(Tagged<HeapObject> object) {
   if (heap_profiler()->is_sampling_allocations()) {
     return false;
   }
+
+#ifdef V8_ENABLE_HARDWARE_WATCHPOINT_SUPPORT
+  if (SandboxTesting::IsWatchedObject(object)) {
+    return false;
+  }
+#endif  // V8_ENABLE_HARDWARE_WATCHPOINT_SUPPORT
 
   if (HeapLayout::InAnyLargeSpace(object)) {
     return false;
@@ -3763,6 +3758,12 @@ class ExternalPointerSlotInvalidator final
   void VisitExternalPointer(Tagged<HeapObject> host,
                             ExternalPointerSlot slot) override {
     DCHECK_EQ(target_, host);
+    if (IsSharedExternalPointerType(slot.tag_range())) [[unlikely]] {
+      if (!isolate_->owns_shareable_data() &&
+          !HeapLayout::InWritableSharedSpace(host)) {
+        return;
+      }
+    }
     ExternalPointerTable::Space* space =
         IsolateForSandbox(isolate_).GetExternalPointerTableSpaceFor(
             slot.tag_range(), host.address());
@@ -4750,11 +4751,6 @@ size_t Heap::HeapLimitMultiplier(uint64_t physical_memory) {
 }
 
 // static
-size_t Heap::DefaultInitialOldGenerationSize(uint64_t physical_memory) {
-  return 256 * MB * HeapLimitMultiplier(physical_memory);
-}
-
-// static
 size_t Heap::DefaultMinSemiSpaceSize() {
   return RoundUp(512 * KB, NormalPage::kPageSize);
 }
@@ -4933,8 +4929,8 @@ void Heap::ConfigureHeap(const v8::ResourceConstraints& constraints,
     max_old_generation_size =
         RoundDown<NormalPage::kPageSize>(max_old_generation_size);
 
-    // Initialize initial_old_space_size_.
-    std::optional<size_t> initial_old_generation_size =
+    // Initialize initial_old_generation_size.
+    const std::optional<size_t> configured_initial_old_generation_size =
         [&]() -> std::optional<size_t> {
       if (v8_flags.initial_old_space_size > 0) {
         return static_cast<size_t>(v8_flags.initial_old_space_size) * MB;
@@ -4951,32 +4947,32 @@ void Heap::ConfigureHeap(const v8::ResourceConstraints& constraints,
       return std::nullopt;
     }();
 
-    if (initial_old_generation_size.has_value()) {
-      initial_size_overwritten_ = true;
+    size_t initial_old_generation_size;
+    if (configured_initial_old_generation_size.has_value()) {
+      initial_old_generation_size = *configured_initial_old_generation_size;
     } else if (v8_flags.preconfigured_old_space_size > 0) {
-      initial_size_overwritten_ = true;
       initial_old_generation_size =
           static_cast<size_t>(v8_flags.preconfigured_old_space_size) * MB;
-      preconfigured_old_generation_size_ = true;
+    } else if (constraints.initial_old_generation_size_in_bytes() > 0) {
+      initial_old_generation_size =
+          constraints.initial_old_generation_size_in_bytes();
     } else {
-      initial_old_generation_size = Heap::DefaultInitialOldGenerationSize(
-          constraints.physical_memory_size_in_bytes());
-      if (constraints.initial_old_generation_size_in_bytes() > 0) {
-        initial_old_generation_size =
-            constraints.initial_old_generation_size_in_bytes();
-      }
+      constexpr size_t kDefaultInitialOldGenerationSize = 32 * MB;
+      initial_old_generation_size = kDefaultInitialOldGenerationSize;
     }
     initial_old_generation_size =
-        std::min(*initial_old_generation_size, max_old_generation_size / 2);
+        std::max(initial_old_generation_size, MinOldGenerationSize());
     initial_old_generation_size =
-        RoundDown<NormalPage::kPageSize>(*initial_old_generation_size);
+        std::min(initial_old_generation_size, max_old_generation_size / 2);
+    initial_old_generation_size =
+        RoundDown<NormalPage::kPageSize>(initial_old_generation_size);
 
     limits_.reset(new HeapLimits(this, constraints, max_old_generation_size,
-                                 *initial_old_generation_size));
-    if (initial_size_overwritten_ && !preconfigured_old_generation_size_) {
-      // If the embedder pre-configures the initial old generation size,
+                                 initial_old_generation_size));
+    if (configured_initial_old_generation_size.has_value()) {
+      // If the initial old generation size is explicitly configured via flags,
       // then allow V8 to skip full GCs below that threshold.
-      limits()->SetMinimumSizes(*initial_old_generation_size,
+      limits()->SetMinimumSizes(initial_old_generation_size,
                                 constraints.physical_memory_size_in_bytes());
     }
   }
@@ -5106,14 +5102,19 @@ size_t Heap::OldGenerationSizeOfObjects() const {
   total += lo_space()->SizeOfObjects();
   total += code_space()->SizeOfObjects();
   total += code_lo_space()->SizeOfObjects();
-  if (shared_space()) {
-    total += shared_space()->SizeOfObjects();
-  }
-  if (shared_lo_space()) {
-    total += shared_lo_space()->SizeOfObjects();
-  }
   total += trusted_space()->SizeOfObjects();
   total += trusted_lo_space()->SizeOfObjects();
+  // On client isolate, the shared spaces will be nullptr.
+  if (shared_space()) {
+    DCHECK(isolate()->is_shared_space_isolate());
+    DCHECK_NOT_NULL(shared_lo_space());
+    DCHECK_NOT_NULL(shared_trusted_space());
+    DCHECK_NOT_NULL(shared_trusted_lo_space());
+    total += shared_space()->SizeOfObjects();
+    total += shared_lo_space()->SizeOfObjects();
+    total += shared_trusted_space()->SizeOfObjects();
+    total += shared_trusted_lo_space()->SizeOfObjects();
+  }
   return total;
 }
 
@@ -5670,7 +5671,7 @@ Heap::IncrementalMarkingLimitReached() {
 }
 
 bool Heap::ShouldStressCompaction() const {
-  return v8_flags.stress_compaction && (gc_count_.value() & 1) != 0;
+  return v8_flags.stress_compaction && (stress_compaction_gc_count_ & 1) != 0;
 }
 
 void Heap::EnableInlineAllocation() { inline_allocation_enabled_ = true; }
@@ -5990,9 +5991,7 @@ void Heap::SetUpSpaces() {
 
   main_thread_local_heap()->SetUpMainThread();
 
-  base::TimeTicks startup_time = base::TimeTicks::Now();
-
-  tracer_.reset(new GCTracer(this, startup_time));
+  tracer_.reset(new GCTracer(this, base::TimeTicks::Now()));
   array_buffer_sweeper_.reset(new ArrayBufferSweeper(this));
   memory_measurement_.reset(new MemoryMeasurement(isolate()));
   if (v8_flags.memory_reducer) memory_reducer_ = MemoryReducer::Create(this);
@@ -6021,10 +6020,6 @@ void Heap::SetUpSpaces() {
     stress_scavenge_observer_ = new StressScavengeObserver(this);
     allocator()->new_space_allocator()->AddAllocationObserver(
         stress_scavenge_observer_);
-  }
-
-  if (v8_flags.memory_balancer) {
-    mb_.reset(new MemoryBalancer(this, startup_time));
   }
 }
 
@@ -6609,6 +6604,7 @@ void Heap::VerifySlotRangeHasNoRecordedSlots(Address start, Address end) {
   RememberedSet<OLD_TO_NEW>::CheckNoneInRange(page, start, end);
   RememberedSet<OLD_TO_NEW_BACKGROUND>::CheckNoneInRange(page, start, end);
   RememberedSet<OLD_TO_SHARED>::CheckNoneInRange(page, start, end);
+  RememberedSet<TRUSTED_TO_SHARED_TRUSTED>::CheckNoneInRange(page, start, end);
 #endif
 }
 #endif
@@ -6668,6 +6664,15 @@ void Heap::ClearRecordedSlotRange(Address start, Address end,
       RememberedSet<OLD_TO_SHARED>::RemoveRange(page, start, end,
                                                 SlotSet::KEEP_EMPTY_BUCKETS);
     }
+#ifdef DEBUG
+    // Currently no trusted object with ProtectedPointerSlots is trimmed here
+    // (only UncompiledDataWithPreparseData, whose trimmed slot is untrusted).
+    // If this ever changes, trusted remembered sets must be cleared
+    // unconditionally because filler maps at `start` use the main cage.
+    RememberedSet<TRUSTED_TO_TRUSTED>::CheckNoneInRange(page, start, end);
+    RememberedSet<TRUSTED_TO_SHARED_TRUSTED>::CheckNoneInRange(page, start,
+                                                               end);
+#endif
   }
 #endif
 }
@@ -6902,7 +6907,7 @@ void Heap::ExternalStringTable::CleanUp() {
     DCHECK(IsExternalString(o));
     DCHECK(!HeapLayout::InYoungGeneration(o));
     old_strings_[last++] = o;
-    bytes += Cast<ExternalString>(o)->length();
+    bytes += Cast<ExternalString>(o)->ExternalPayloadSize();
   }
   old_strings_.resize(last);
   bytes_ = bytes;

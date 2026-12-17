@@ -72,7 +72,6 @@
 #include "src/heap/zapping.h"
 #include "src/init/v8.h"
 #include "src/logging/tracing-flags.h"
-#include "src/objects/embedder-data-array-inl.h"
 #include "src/objects/foreign.h"
 #include "src/objects/hash-table-inl.h"
 #include "src/objects/heap-object-field-inl.h"
@@ -125,7 +124,13 @@ class FullMarkingVerifier : public MarkingVerifierBase {
     VerifyMarking(heap_->code_lo_space());
     if (heap_->shared_lo_space()) VerifyMarking(heap_->shared_lo_space());
     VerifyMarking(heap_->trusted_space());
+    if (heap_->shared_trusted_space()) {
+      VerifyMarking(heap_->shared_trusted_space());
+    }
     VerifyMarking(heap_->trusted_lo_space());
+    if (heap_->shared_trusted_lo_space()) {
+      VerifyMarking(heap_->shared_trusted_lo_space());
+    }
   }
 
  protected:
@@ -846,6 +851,9 @@ void MarkCompactCollector::VerifyMarking() {
     heap_->code_space()->VerifyLiveBytes();
     if (heap_->shared_space()) heap_->shared_space()->VerifyLiveBytes();
     heap_->trusted_space()->VerifyLiveBytes();
+    if (heap_->shared_trusted_space()) {
+      heap_->shared_trusted_space()->VerifyLiveBytes();
+    }
     if (v8_flags.minor_ms && heap_->paged_new_space()) {
       heap_->paged_new_space()->paged_space()->VerifyLiveBytes();
     }
@@ -860,9 +868,9 @@ void ShrinkPagesToObjectSizes(Heap* heap, OldLargeObjectSpace* space) {
   for (auto it = space->begin(); it != space->end();) {
     LargePage* current = *(it++);
     Tagged<HeapObject> object = current->GetObject();
-    const size_t object_size = static_cast<size_t>(object->Size());
+    const SafeHeapObjectSize object_size = object->SafeSize();
     space->ShrinkPageToObjectSize(current, object, object_size);
-    surviving_object_size += object_size;
+    surviving_object_size += object_size.value();
   }
   space->set_objects_size(surviving_object_size);
 }
@@ -2338,6 +2346,10 @@ std::pair<size_t, size_t> MarkCompactCollector::ProcessMarkingWorklist(
   return std::make_pair(bytes_processed, objects_processed);
 }
 
+template std::pair<size_t, size_t> MarkCompactCollector::ProcessMarkingWorklist<
+    MarkCompactCollector::MarkingWorklistProcessingMode::kDefault>(
+    v8::base::TimeDelta max_duration, size_t max_bytes_to_process);
+
 bool MarkCompactCollector::ProcessEphemeron(Tagged<HeapObject> key,
                                             Tagged<HeapObject> value) {
   EphemeronResult result = ApplyEphemeronSemantics(key, value);
@@ -2433,8 +2445,12 @@ void MarkCompactCollector::ProcessTopOptimizedFrame(ObjectVisitor* visitor,
 
 void MarkCompactCollector::RecordObjectStats() {
   if (V8_LIKELY(!TracingFlags::is_gc_stats_enabled())) return;
-  // Cannot run during bootstrapping due to incomplete objects.
-  if (heap_->isolate()->bootstrapper()->IsActive()) return;
+  // Cannot run during bootstrapping or deserialization due to incomplete
+  // objects.
+  if (heap_->isolate()->bootstrapper()->IsActive() ||
+      heap_->isolate()->has_active_deserializer()) {
+    return;
+  }
   TRACE_EVENT(TRACE_GC_CATEGORIES, "V8.GC_OBJECT_DUMP_STATISTICS");
   heap_->CreateObjectStats();
   ObjectStatsCollector collector(heap_, heap_->live_object_stats_.get(),
@@ -3162,7 +3178,11 @@ void MarkCompactCollector::ClearNonLiveReferences() {
   if (isolate->OwnsStringTables()) {
     const int removed =
         string_table_removed_count.load(std::memory_order_relaxed);
-    if (removed > 0) {
+    // With --shrink-string-table, NotifyElementsRemoved() may also shrink the
+    // string table; memory-reducing GCs use a tighter shrink threshold and can
+    // shrink even when `removed == 0`.
+    if (removed > 0 ||
+        (v8_flags.shrink_string_table && heap_->ShouldReduceMemory())) {
       isolate->string_table()->NotifyElementsRemoved(removed);
     }
   }
@@ -3344,6 +3364,9 @@ void MarkCompactCollector::FlushBytecodeFromSFI(
       chunk, compiled_data_start, compiled_data_start + compiled_data_size,
       SlotSet::FREE_EMPTY_BUCKETS);
   RememberedSet<TRUSTED_TO_TRUSTED>::RemoveRange(
+      chunk, compiled_data_start, compiled_data_start + compiled_data_size,
+      SlotSet::FREE_EMPTY_BUCKETS);
+  RememberedSet<TRUSTED_TO_SHARED_TRUSTED>::RemoveRange(
       chunk, compiled_data_start, compiled_data_start + compiled_data_size,
       SlotSet::FREE_EMPTY_BUCKETS);
 
@@ -4572,7 +4595,8 @@ bool LiveObjectVisitor::VisitMarkedObjects(NormalPage* page, Visitor* visitor,
                                            Tagged<HeapObject>* failed_object) {
   TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.gc"),
               "LiveObjectVisitor::VisitMarkedObjects");
-  for (auto [object, size] : LiveObjectRange(page)) {
+  for (auto [object, size] :
+       LiveObjectRange<ConcurrencyMode::kSynchronous>(page)) {
     if (!visitor->Visit(object, size)) {
       *failed_object = object;
       return false;
@@ -4586,7 +4610,8 @@ void LiveObjectVisitor::VisitMarkedObjectsNoFail(NormalPage* page,
                                                  Visitor* visitor) {
   TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.gc"),
               "LiveObjectVisitor::VisitMarkedObjectsNoFail");
-  for (auto [object, size] : LiveObjectRange(page)) {
+  for (auto [object, size] :
+       LiveObjectRange<ConcurrencyMode::kSynchronous>(page)) {
     const bool success = visitor->Visit(object, size);
     USE(success);
     DCHECK(success);
@@ -5779,6 +5804,10 @@ void ReRecordPage(Heap* heap, Address failed_start, NormalPage* page) {
   RememberedSet<OLD_TO_SHARED>::RemoveRangeTyped(page, page->area_start(),
                                                  failed_start);
 
+  RememberedSet<TRUSTED_TO_SHARED_TRUSTED>::RemoveRange(
+      page, page->area_start(), failed_start, SlotSet::FREE_EMPTY_BUCKETS);
+  DCHECK_NULL(page->typed_slot_set<TRUSTED_TO_SHARED_TRUSTED>());
+
   // Re-record slots and recompute live bytes.
   EvacuateRecordOnlyVisitor visitor(heap);
   LiveObjectVisitor::VisitMarkedObjectsNoFail(page, &visitor);
@@ -5988,7 +6017,7 @@ void MarkCompactCollector::SweepLargeSpace(LargeObjectSpace* space) {
       current->SetLiveBytes(0);
     }
     current->marking_progress_tracker().ResetIfEnabled();
-    surviving_object_size += static_cast<size_t>(object->Size());
+    surviving_object_size += object->SafeSize().value();
   }
   space->set_objects_size(surviving_object_size);
 }
@@ -6052,6 +6081,12 @@ void MarkCompactCollector::Sweep() {
                                 GCTracer::Scope::MC_SWEEP_TRUSTED_LO,
                                 ThreadKind::kMain);
     SweepLargeSpace(heap_->trusted_lo_space());
+  }
+  if (heap_->shared_trusted_lo_space()) {
+    GCTracer::Scope sweep_scope(heap_->tracer(),
+                                GCTracer::Scope::MC_SWEEP_SHARED_LO,
+                                ThreadKind::kMain);
+    SweepLargeSpace(heap_->shared_trusted_lo_space());
   }
   if (v8_flags.minor_ms && heap_->new_space()) {
     GCTracer::Scope sweep_scope(heap_->tracer(), GCTracer::Scope::MC_SWEEP_NEW,

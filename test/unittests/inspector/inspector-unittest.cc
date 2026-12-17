@@ -19,6 +19,7 @@
 #include "src/inspector/v8-debugger.h"
 #include "src/inspector/v8-inspector-impl.h"
 #include "src/inspector/v8-inspector-session-impl.h"
+#include "src/inspector/v8-regex.h"
 #include "src/inspector/v8-runtime-agent-impl.h"
 #include "test/common/flag-utils.h"
 #include "test/unittests/heap/heap-utils.h"
@@ -1305,15 +1306,15 @@ class JSCallbackChannel : public V8Inspector::Channel {
 };
 
 void DispatchPause(const v8::FunctionCallbackInfo<v8::Value>& info) {
-  static_cast<V8InspectorSession*>(info.DataV2().As<v8::External>()->Value(
-                                       v8::kExternalPointerTypeTagDefault))
+  static_cast<V8InspectorSession*>(
+      info.Data().As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault))
       ->dispatchProtocolMessage(
           toStringView(R"({"id": 2, "method": "Debugger.pause"})"));
 }
 
 void CaptureIsTopScriptOpaque(const v8::FunctionCallbackInfo<v8::Value>& info) {
   auto* inspector =
-      static_cast<V8Inspector*>(info.DataV2().As<v8::External>()->Value(
+      static_cast<V8Inspector*>(info.Data().As<v8::External>()->Value(
           v8::kExternalPointerTypeTagDefault));
   std::unique_ptr<v8_inspector::V8StackTrace> stack_trace =
       inspector->captureStackTrace(/*fullStack=*/false);
@@ -2036,6 +2037,296 @@ TEST_F(InspectorTest, DestroyInspectorBeforeNearHeapLimitInterrupt) {
       CHECK_EQ(buf[i], 0x01);
     }
   }
+}
+
+TEST_F(InspectorTest, BareContextAndRegexUnderDisallowJavascriptWithExposeGc) {
+  FlagScope<bool> expose_gc_scope(&v8_flags.expose_gc, true);
+  v8::Isolate* isolate = v8_isolate();
+  v8::HandleScope handle_scope(isolate);
+  v8::Local<v8::Context> context = v8_context();
+
+  v8_inspector::V8InspectorClient default_client;
+  std::unique_ptr<V8Inspector> inspector =
+      V8Inspector::create(isolate, &default_client);
+  inspector->contextCreated(V8ContextInfo(context, 1, StringView()));
+
+  v8::Local<v8::Value> error = v8::Exception::Error(NewString("boom"));
+  v8::Local<v8::String> meta_key = NewString("meta");
+  v8::Local<v8::String> meta_value = NewString("details");
+
+  v8::Isolate::DisallowJavascriptExecutionScope no_js(
+      isolate, v8::Isolate::DisallowJavascriptExecutionScope::CRASH_ON_FAILURE);
+
+  auto* inspector_impl =
+      static_cast<v8_inspector::V8InspectorImpl*>(inspector.get());
+  v8_inspector::V8Regex regex(inspector_impl, String16("(test-loop)\\.js$"),
+                              /*caseSensitive=*/true);
+  EXPECT_TRUE(regex.errorMessage().isEmpty());
+
+  int match_length = 0;
+  EXPECT_EQ(10,
+            regex.match(String16("https://a/test-loop.js"), 0, &match_length));
+  EXPECT_EQ(12, match_length);
+  EXPECT_EQ(-1, regex.match(String16("https://a/other.js"), 0, &match_length));
+  EXPECT_EQ(0, match_length);
+
+  EXPECT_TRUE(
+      inspector->associateExceptionData(context, error, meta_key, meta_value));
+}
+
+namespace {
+class DisallowJsTestClient : public v8_inspector::V8InspectorClient {
+ public:
+  explicit DisallowJsTestClient(v8::Local<v8::Context> context)
+      : context_(context) {}
+
+  v8::Local<v8::Context> ensureDefaultContextInGroup(
+      int context_group_id) override {
+    ++ensure_default_context_calls_;
+    return context_;
+  }
+
+  int ensure_default_context_calls() const {
+    return ensure_default_context_calls_;
+  }
+
+ private:
+  v8::Local<v8::Context> context_;
+  int ensure_default_context_calls_ = 0;
+};
+}  // namespace
+
+TEST_F(InspectorTest, DispatchProtocolMessageRespectsDisallowJavascript) {
+  v8::Isolate* isolate = v8_isolate();
+  v8::HandleScope handle_scope(isolate);
+  v8::Local<v8::Context> context = v8_context();
+
+  DisallowJsTestClient client(context);
+  std::unique_ptr<V8Inspector> inspector =
+      V8Inspector::create(isolate, &client);
+  inspector->contextCreated(V8ContextInfo(context, 1, StringView()));
+
+  CollectingChannel channel;
+  std::unique_ptr<V8InspectorSession> session = inspector->connect(
+      1, &channel, toStringView("{}"), V8Inspector::kFullyTrusted);
+
+  RunJS(
+      "globalThis.sideEffects = 0;"
+      "globalThis.fn = function(x) { globalThis.sideEffects++; return x; };"
+      "\n//# sourceURL=https://example.com/app.js");
+
+  auto extract_object_id = [](const std::string& response) {
+    const char kKey[] = "\"objectId\":\"";
+    size_t start = response.find(kKey);
+    CHECK_NE(start, std::string::npos);
+    start += strlen(kKey);
+    size_t end = response.find('"', start);
+    CHECK_NE(end, std::string::npos);
+    return response.substr(start, end - start);
+  };
+
+  session->dispatchProtocolMessage(Utf8View(
+      R"({"id":1,"method":"Runtime.evaluate","params":{"expression":"fn","contextId":1}})"));
+  std::string fn_id = extract_object_id(channel.lastResponse().utf8());
+
+  {
+    v8::Isolate::DisallowJavascriptExecutionScope no_js(
+        isolate,
+        v8::Isolate::DisallowJavascriptExecutionScope::THROW_ON_FAILURE);
+
+    // Runtime.evaluate must not bypass DisallowJavascriptExecutionScope.
+    session->dispatchProtocolMessage(Utf8View(
+        R"({"id":2,"method":"Runtime.evaluate","params":{"expression":"globalThis.sideEffects++","contextId":1}})"));
+    EXPECT_NE(channel.lastResponse().utf8().find("exceptionDetails"),
+              std::string::npos);
+
+    // Runtime.callFunctionOn with unserializableValue exercises
+    // V8InspectorImpl::compileAndRunInternalScript and must also fail without
+    // executing JS or leaving an uncaught pending exception.
+    std::string call_cmd =
+        R"({"id":3,"method":"Runtime.callFunctionOn","params":{"objectId":")" +
+        fn_id +
+        R"(","functionDeclaration":"function(x) { globalThis.sideEffects++; return x; }","arguments":[{"unserializableValue":"-0"}]}})";
+    session->dispatchProtocolMessage(Utf8View(call_cmd));
+    EXPECT_NE(channel.lastResponse().utf8().find("\"error\""),
+              std::string::npos);
+    EXPECT_FALSE(i_isolate()->has_exception());
+  }
+
+  {
+    v8::Isolate::DisallowJavascriptExecutionScope no_js(
+        isolate,
+        v8::Isolate::DisallowJavascriptExecutionScope::CRASH_ON_FAILURE);
+
+    // Interrupt-safe commands (Debugger.enable, Debugger.setBreakpointByUrl,
+    // Runtime.terminateExecution) must succeed without executing JS, even under
+    // CRASH_ON_FAILURE (matching InvokeApiInterruptCallbacks).
+    session->dispatchProtocolMessage(
+        Utf8View(R"({"id":4,"method":"Debugger.enable"})"));
+    EXPECT_EQ(channel.lastResponse().utf8().find("\"error\""),
+              std::string::npos);
+
+    session->dispatchProtocolMessage(Utf8View(
+        R"({"id":5,"method":"Debugger.setBreakpointByUrl","params":{"lineNumber":0,"urlRegex":"(app)\\.js$"}})"));
+    EXPECT_EQ(channel.lastResponse().utf8().find("\"error\""),
+              std::string::npos);
+    EXPECT_NE(channel.lastResponse().utf8().find("\"locations\":[{"),
+              std::string::npos);
+
+    // Runtime.terminateExecution outside any entered context must fall back to
+    // an already-registered context via forEachContext without calling
+    // ensureDefaultContextInGroup.
+    context->Exit();
+    session->dispatchProtocolMessage(
+        Utf8View(R"({"id":6,"method":"Runtime.terminateExecution"})"));
+    context->Enter();
+    EXPECT_EQ(0, client.ensure_default_context_calls());
+    EXPECT_TRUE(i_isolate()->stack_guard()->CheckTerminateExecution());
+  }
+  v8::MicrotasksScope::PerformCheckpoint(isolate);
+  EXPECT_FALSE(i_isolate()->stack_guard()->CheckTerminateExecution());
+  EXPECT_FALSE(isolate->IsExecutionTerminating());
+  EXPECT_NE(channel.lastResponse().utf8().find("\"id\":6"), std::string::npos);
+  EXPECT_EQ(channel.lastResponse().utf8().find("\"error\""), std::string::npos);
+
+  struct TerminateInterruptData {
+    Isolate* i_isolate;
+    V8InspectorSession* session;
+    const char* message;
+  };
+  auto terminate_on_interrupt = [](v8::Isolate* isolate, void* raw_data) {
+    auto* data = static_cast<TerminateInterruptData*>(raw_data);
+    EXPECT_TRUE(isolate->InContext());
+    data->session->dispatchProtocolMessage(Utf8View(data->message));
+    EXPECT_TRUE(data->i_isolate->stack_guard()->CheckTerminateExecution());
+  };
+
+  // Runtime.terminateExecution inside an interrupt with `context` (same group)
+  // entered uses `currentContext` and unwinds JS execution cleanly.
+  v8::Local<v8::Script> loop_script =
+      v8::Script::Compile(context, NewString("while (true) {}"))
+          .ToLocalChecked();
+  TerminateInterruptData same_group_interrupt{
+      i_isolate(), session.get(),
+      R"({"id":7,"method":"Runtime.terminateExecution"})"};
+  isolate->RequestInterrupt(terminate_on_interrupt, &same_group_interrupt);
+  EXPECT_TRUE(loop_script->Run(context).IsEmpty());
+  EXPECT_EQ(0, client.ensure_default_context_calls());
+  EXPECT_FALSE(i_isolate()->stack_guard()->CheckTerminateExecution());
+  EXPECT_FALSE(isolate->IsExecutionTerminating());
+  EXPECT_NE(channel.lastResponse().utf8().find("\"id\":7"), std::string::npos);
+  EXPECT_EQ(channel.lastResponse().utf8().find("\"error\""), std::string::npos);
+
+  // Runtime.terminateExecution inside an interrupt while another context group
+  // is entered on the same Isolate falls back to `currentContext` and unwinds.
+  v8::Local<v8::Context> other_context = v8::Context::New(isolate);
+  inspector->contextCreated(V8ContextInfo(other_context, 2, StringView()));
+  {
+    v8::Context::Scope other_scope(other_context);
+    v8::Local<v8::Script> other_loop_script =
+        v8::Script::Compile(other_context, NewString("while (true) {}"))
+            .ToLocalChecked();
+    TerminateInterruptData cross_group_interrupt{
+        i_isolate(), session.get(),
+        R"({"id":8,"method":"Runtime.terminateExecution"})"};
+    isolate->RequestInterrupt(terminate_on_interrupt, &cross_group_interrupt);
+    EXPECT_TRUE(other_loop_script->Run(other_context).IsEmpty());
+  }
+  EXPECT_EQ(0, client.ensure_default_context_calls());
+  EXPECT_FALSE(i_isolate()->stack_guard()->CheckTerminateExecution());
+  EXPECT_FALSE(isolate->IsExecutionTerminating());
+  EXPECT_NE(channel.lastResponse().utf8().find("\"id\":8"), std::string::npos);
+  EXPECT_EQ(channel.lastResponse().utf8().find("\"error\""), std::string::npos);
+
+  v8::Local<v8::Value> side_effects = RunJS("String(globalThis.sideEffects)");
+  v8::String::Utf8Value side_effects_utf8(isolate, side_effects);
+  EXPECT_EQ("0", std::string(*side_effects_utf8));
+}
+
+TEST_F(InspectorTest, ConsoleCallbacksAfterInspectorDestruction) {
+  v8::Isolate* isolate = v8_isolate();
+  v8::HandleScope handle_scope(isolate);
+  v8::Local<v8::Context> context = v8_context();
+
+  v8_inspector::V8InspectorClient default_client;
+  std::unique_ptr<V8Inspector> inspector;
+  NoopChannel channel;
+  std::unique_ptr<V8InspectorSession> session;
+
+  auto reset_inspector = [&]() {
+    session.reset();
+    inspector.reset();
+  };
+  auto init_inspector = [&]() {
+    reset_inspector();
+    inspector = V8Inspector::create(isolate, &default_client);
+    V8ContextInfo context_info(context, 1, StringView());
+    context_info.hasMemoryOnConsole = true;
+    inspector->contextCreated(context_info);
+    session = inspector->connect(1, &channel, StringView(),
+                                 V8Inspector::kFullyTrusted);
+    session->dispatchProtocolMessage(Utf8View(
+        R"({"id":1,"method":"Runtime.evaluate","params":{"expression":"globalThis.stashedKeys = keys; globalThis.stashedDir = dir; globalThis.stashedInspect = inspect; globalThis.stashedQueryObjects = queryObjects; globalThis.preExistingTask = console.createTask('pre');","contextId":1,"includeCommandLineAPI":true}})"));
+  };
+
+  using ResetFn = std::function<void()>;
+  ResetFn reset_cb = reset_inspector;
+  auto destroy_callback = [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+    auto* cb = static_cast<ResetFn*>(info.Data().As<v8::External>()->Value(
+        v8::kExternalPointerTypeTagDefault));
+    (*cb)();
+    info.GetReturnValue().Set(7);
+  };
+  v8::Local<v8::Function> destroy_fn =
+      v8::Function::New(context, destroy_callback,
+                        v8::External::New(isolate, &reset_cb,
+                                          v8::kExternalPointerTypeTagDefault))
+          .ToLocalChecked();
+  CHECK(context->Global()
+            ->Set(context, NewString("teardownInspector"), destroy_fn)
+            .FromJust());
+
+  // 1. Direct calls to console extensions and stashed CommandLineAPI functions
+  // after V8Inspector has been torn down must behave as no-ops rather than
+  // crashing.
+  init_inspector();
+  reset_inspector();
+  EXPECT_TRUE(RunJS("console.createTask('post-teardown')")->IsUndefined());
+  EXPECT_TRUE(RunJS("console.memory")->IsUndefined());
+  RunJS("console.memory = {}");
+  EXPECT_TRUE(RunJS("preExistingTask.run(() => 1)")->IsUndefined());
+  EXPECT_TRUE(RunJS("stashedKeys({a: 1})")->IsUndefined());
+  EXPECT_TRUE(RunJS("stashedDir({})")->IsUndefined());
+
+  // 2. Tearing down V8Inspector reentrantly inside a console task callback.
+  init_inspector();
+  v8::Local<v8::Value> task_res =
+      RunJS("console.createTask('nested').run(teardownInspector)");
+  EXPECT_EQ(7, task_res->Int32Value(context).FromJust());
+  EXPECT_EQ(nullptr, inspector.get());
+
+  // 3. Tearing down V8Inspector reentrantly during console label conversion
+  // and CommandLineAPI option/argument inspection.
+  init_inspector();
+  RunJS("console.count({ toString() { teardownInspector(); return 'x'; } })");
+  EXPECT_EQ(nullptr, inspector.get());
+
+  init_inspector();
+  RunJS(
+      "console.timeStamp({ toString() { teardownInspector(); return 't'; } })");
+  EXPECT_EQ(nullptr, inspector.get());
+
+  init_inspector();
+  RunJS(
+      "stashedInspect({}, { get focus() { teardownInspector(); return false; } "
+      "})");
+  EXPECT_EQ(nullptr, inspector.get());
+
+  init_inspector();
+  RunJS(
+      "stashedQueryObjects(new Proxy(function() {}, { get() { "
+      "teardownInspector(); return {}; } }))");
+  EXPECT_EQ(nullptr, inspector.get());
 }
 }  // namespace internal
 }  // namespace v8

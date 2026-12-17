@@ -4,14 +4,6 @@
 
 #include "src/snapshot/code-serializer.h"
 
-#if V8_BORINGSSL_SHA256
-// OpenSSL 3.0+ deprecates the low-level SHA256_Init/Update/Final API, which
-// remains the standard streaming SHA-256 interface in BoringSSL. Suppress the
-// deprecation warning when building against OpenSSL (e.g. in Node.js).
-#define OPENSSL_SUPPRESS_DEPRECATED
-#include <openssl/sha.h>
-#endif
-
 #include <algorithm>
 #include <memory>
 
@@ -112,15 +104,18 @@ ScriptCompiler::CachedData* CodeSerializer::Serialize(
   // Serialize code object.
   DirectHandle<String> source(Cast<String>(script->source()), isolate);
   DirectHandle<FixedArray> wrapped_arguments;
+  uint32_t context_extension_count = 0;
   if (script->is_wrapped()) {
     wrapped_arguments =
         DirectHandle<FixedArray>(script->wrapped_arguments(), isolate);
+    context_extension_count = info->context_extension_count();
   }
 
   HandleScope scope(isolate);
-  CodeSerializer cs(isolate, SerializedCodeData::SourceHash(
-                                 source, wrapped_arguments,
-                                 script->origin_options(), isolate));
+  CodeSerializer cs(
+      isolate, SerializedCodeData::SourceHash(source, wrapped_arguments,
+                                              script->origin_options(), isolate,
+                                              context_extension_count));
   DisallowGarbageCollection no_gc;
 
 #ifndef DEBUG
@@ -147,7 +142,11 @@ AlignedCachedData* CodeSerializer::SerializeSharedFunctionInfo(
     Handle<SharedFunctionInfo> info) {
   DisallowGarbageCollection no_gc;
 
-  if (!isolate()->requires_bytecode_for_code_coverage()) {
+  // Do not serialize bytecode if code coverage is active or was toggled in this
+  // isolate (indicated by disable_bytecode_flushing), since existing bytecode
+  // on the heap may have been compiled under non-best-effort coverage settings.
+  if (!isolate()->requires_bytecode_for_code_coverage() &&
+      !isolate()->disable_bytecode_flushing()) {
     VisitRootPointer(Root::kHandleScope, nullptr,
                      FullObjectSlot(info.location()));
     SerializeDeferredObjects();
@@ -345,16 +344,28 @@ void CreateInterpreterDataForDeserializedCode(
     DCHECK(shared_info->HasBytecodeArray());
     DirectHandle<SharedFunctionInfo> sfi(shared_info, isolate);
 
-    DirectHandle<BytecodeArray> bytecode(sfi->GetBytecodeArray(isolate),
-                                         isolate);
+    // Read the trusted data once, so that the InterpreterData is installed on
+    // the same baseline Code (if any) whose bytecode it wraps.
+    DirectHandle<Code> baseline_code;
+    DirectHandle<BytecodeArray> bytecode;
+    {
+      DisallowGarbageCollection no_gc;
+      Tagged<Code> raw_baseline_code;
+      if (TryCast<Code>(sfi->GetTrustedData(isolate), &raw_baseline_code)) {
+        baseline_code = direct_handle(raw_baseline_code, isolate);
+        bytecode = direct_handle(raw_baseline_code->GetBaselineBytecodeArray(),
+                                 isolate);
+      } else {
+        bytecode = direct_handle(sfi->GetBytecodeArray(isolate), isolate);
+      }
+    }
     DirectHandle<Code> code =
         Builtins::CreateInterpreterEntryTrampolineForProfiling(isolate);
     DirectHandle<InterpreterData> interpreter_data =
         isolate->factory()->NewInterpreterData(bytecode, code);
 
-    if (sfi->HasBaselineCode()) {
-      sfi->baseline_code(kAcquireLoad)
-          ->set_bytecode_or_interpreter_data(*interpreter_data);
+    if (!baseline_code.is_null()) {
+      baseline_code->set_bytecode_or_interpreter_data(*interpreter_data);
     } else {
       sfi->set_interpreter_data(isolate, *interpreter_data);
     }
@@ -412,18 +423,19 @@ void FinalizeDeserialization(Isolate* isolate,
   TRACE_EVENT0(TRACE_DISABLED_BY_DEFAULT("v8.compile"),
                "V8.FinalizeDeserialization");
 
+  DirectHandle<Script> script(Cast<Script>(result->script()), isolate);
+  // Reset the script details, including origin options and host-defined
+  // options, before any logging/profiling hooks inspect the script.
+  {
+    DisallowGarbageCollection no_gc;
+    SetScriptFieldsFromDetails(isolate, *script, script_details, &no_gc);
+  }
+
   const bool log_code_creation = isolate->IsLoggingCodeCreation();
 
   if (V8_UNLIKELY(isolate->interpreted_frames_native_stack())) {
     CreateInterpreterDataForDeserializedCode(isolate, result,
                                              log_code_creation);
-  }
-
-  DirectHandle<Script> script(Cast<Script>(result->script()), isolate);
-  // Reset the script details, including host-defined options.
-  {
-    DisallowGarbageCollection no_gc;
-    SetScriptFieldsFromDetails(isolate, *script, script_details, &no_gc);
   }
 
   bool needs_source_positions = isolate->NeedsSourcePositions();
@@ -542,7 +554,8 @@ MaybeDirectHandle<SharedFunctionInfo> CodeSerializer::Deserialize(
   const SerializedCodeData scd = SerializedCodeData::FromCachedData(
       isolate, cached_data,
       SerializedCodeData::SourceHash(source, wrapped_arguments,
-                                     script_details.origin_options, isolate),
+                                     script_details.origin_options, isolate,
+                                     script_details.context_extension_count),
       &sanity_check_result);
   if (sanity_check_result != SerializedCodeSanityCheckResult::kSuccess) {
     if (v8_flags.profile_deserialization) {
@@ -717,6 +730,11 @@ CodeSerializer::FinishOffThreadDeserialize(
 
   if (background_merge_task &&
       background_merge_task->HasPendingForegroundWork()) {
+    if (isolate->disable_bytecode_flushing()) {
+      // Coverage mode changed while this merge was in flight; abort and fall
+      // back to compiling a fresh script.
+      return MaybeDirectHandle<SharedFunctionInfo>();
+    }
     DCHECK_EQ(data.scripts.size(), 1);
     DirectHandle<Script> new_script = data.scripts[0];
     result =
@@ -822,8 +840,9 @@ SerializedCodeSanityCheckResult SerializedCodeData::SanityCheckJustSource(
   if (!script_details.wrapped_arguments.is_null()) {
     wrapped_arguments = script_details.wrapped_arguments.ToHandleChecked();
   }
-  return SanityCheckJustSource(SourceHash(
-      source, wrapped_arguments, script_details.origin_options, isolate));
+  return SanityCheckJustSource(
+      SourceHash(source, wrapped_arguments, script_details.origin_options,
+                 isolate, script_details.context_extension_count));
 }
 
 SerializedCodeSanityCheckResult SerializedCodeData::SanityCheckJustSource(
@@ -887,21 +906,25 @@ SerializedCodeData::SourceHash SerializedCodeData::GetHeaderSourceHash() const {
 
 namespace {
 
-void HashString(SHA256_CTX* ctx, Isolate* isolate,
+void HashString(Sha256Stream* sha256, Isolate* isolate,
                 DirectHandle<String> string) {
   string = String::Flatten(isolate, string);
   DisallowGarbageCollection no_gc;
-  uint32_t length = string->length();
-  SHA256_Update(ctx, &length, sizeof(length));
   SharedStringAccessGuardIfNeeded access_guard(isolate);
   String::FlatContent flat = string->GetFlatContent(no_gc, access_guard);
+  using LengthField = base::BitField<uint32_t, 0, 31>;
+  static_assert(String::kMaxLength <= LengthField::kMax);
+  using IsOneByteField = LengthField::Next<bool, 1>;
+  uint32_t header = LengthField::encode(string->length()) |
+                    IsOneByteField::encode(flat.IsOneByte());
+  sha256->Update(&header, sizeof(header));
   if (flat.IsOneByte()) {
     base::Vector<const uint8_t> chars = flat.ToOneByteVector();
-    SHA256_Update(ctx, chars.begin(), chars.length());
+    sha256->Update(chars.begin(), chars.length());
   } else {
     DCHECK(flat.IsTwoByte());
     base::Vector<const base::uc16> chars = flat.ToUC16Vector();
-    SHA256_Update(ctx, chars.begin(), chars.length() * sizeof(base::uc16));
+    sha256->Update(chars.begin(), chars.length() * sizeof(base::uc16));
   }
 }
 
@@ -909,10 +932,11 @@ void HashString(SHA256_CTX* ctx, Isolate* isolate,
 
 SerializedCodeData::SourceHash::SourceHash(
     DirectHandle<String> source, DirectHandle<FixedArray> wrapped_arguments,
-    ScriptOriginOptions origin_options, Isolate* isolate) {
+    ScriptOriginOptions origin_options, Isolate* isolate,
+    uint32_t context_extension_count) {
+  DCHECK_IMPLIES(wrapped_arguments.is_null(), context_extension_count == 0);
   if (v8_flags.code_cache_source_hash_sha256) {
-    SHA256_CTX ctx;
-    SHA256_Init(&ctx);
+    Sha256Stream sha256;
 
     // Hash compilation-affecting metadata bits into the SHA-256 context.
     // Only IsModule() in ScriptOriginOptions affects how JS source text is
@@ -920,25 +944,27 @@ SerializedCodeData::SourceHash::SourceHash(
     uint8_t flags = 0;
     if (!wrapped_arguments.is_null()) flags |= 1;
     if (origin_options.IsModule()) flags |= 2;
-    SHA256_Update(&ctx, &flags, sizeof(flags));
+    sha256.Update(&flags, sizeof(flags));
 
     // For CompileFunction, wrapped_arguments holds the parameter names (while
-    // source only holds the function body). Hash the argument count and each
-    // length-prefixed parameter string so parameter changes invalidate the
-    // cache.
+    // source only holds the function body) and context_extension_count holds
+    // the number of outer WITH_SCOPE extensions. Hash the context extension
+    // count, argument count, and each length-prefixed parameter string so
+    // parameter or extension count changes invalidate the cache.
     if (!wrapped_arguments.is_null()) {
+      sha256.Update(&context_extension_count, sizeof(context_extension_count));
       uint32_t argc = wrapped_arguments->ulength().value();
-      SHA256_Update(&ctx, &argc, sizeof(argc));
+      sha256.Update(&argc, sizeof(argc));
       for (uint32_t i = 0; i < argc; ++i) {
         DirectHandle<String> arg(Cast<String>(wrapped_arguments->get(i)),
                                  isolate);
-        HashString(&ctx, isolate, arg);
+        HashString(&sha256, isolate, arg);
       }
     }
 
-    HashString(&ctx, isolate, source);
+    HashString(&sha256, isolate, source);
 
-    SHA256_Final(data_.data(), &ctx);
+    sha256.Final(data_.data());
   } else {
     data_.fill(0);
     using LengthField = base::BitField<uint32_t, 0, 29>;
@@ -953,6 +979,9 @@ SerializedCodeData::SourceHash::SourceHash(
     hash = IsModuleField::update(hash, origin_options.IsModule());
     base::WriteLittleEndianValue<uint32_t>(
         reinterpret_cast<Address>(data_.data()), hash);
+    base::WriteLittleEndianValue<uint32_t>(
+        reinterpret_cast<Address>(data_.data() + kUInt32Size),
+        context_extension_count);
   }
 }
 

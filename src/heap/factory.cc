@@ -52,7 +52,7 @@
 #include "src/objects/cpp-heap-object-wrapper-inl.h"
 #include "src/objects/debug-objects-inl.h"
 #include "src/objects/descriptor-array-inl.h"
-#include "src/objects/embedder-data-array-inl.h"
+#include "src/objects/embedder-data-slot-inl.h"
 #include "src/objects/feedback-cell-inl.h"
 #include "src/objects/fixed-array-base-inl.h"
 #include "src/objects/fixed-array-inl.h"
@@ -75,7 +75,6 @@
 #include "src/objects/js-weak-refs-inl.h"
 #include "src/objects/literal-objects-inl.h"
 #include "src/objects/managed-inl.h"
-#include "src/objects/megadom-handler-inl.h"
 #include "src/objects/microtask-inl.h"
 #include "src/objects/module-inl.h"
 #include "src/objects/name.h"
@@ -442,24 +441,6 @@ Handle<FeedbackVector> Factory::NewFeedbackVector(
                                              *closure_feedback_cell_array,
                                              *parent_feedback_cell),
                 isolate());
-}
-
-DirectHandle<EmbedderDataArray> Factory::NewEmbedderDataArray(int length) {
-  DCHECK_LE(0, length);
-  int size = EmbedderDataArray::SizeFor(length);
-  Tagged<EmbedderDataArray> array =
-      Cast<EmbedderDataArray>(AllocateRawWithImmortalMap(
-          size, AllocationType::kYoung, *embedder_data_array_map()));
-  DisallowGarbageCollection no_gc;
-  array->set_length(length);
-
-  if (length > 0) {
-    for (int i = 0; i < length; i++) {
-      // TODO(v8): consider initializing embedded data array with Smi::zero().
-      EmbedderDataSlot(array, i).Initialize(*undefined_value());
-    }
-  }
-  return direct_handle(array, isolate());
 }
 
 Handle<TurboshaftWord32RangeType> Factory::NewTurboshaftWord32RangeType(
@@ -1595,9 +1576,9 @@ DirectHandle<Symbol> Factory::NewPrivateBrandSymbol(DirectHandle<String> name) {
   return direct_handle(symbol, isolate());
 }
 
-Tagged<Context> Factory::NewContextInternal(DirectHandle<Map> map, int size,
-                                            int variadic_part_length,
-                                            AllocationType allocation) {
+Tagged<Context> Factory::NewRawContext(DirectHandle<Map> map, int size,
+                                       int variadic_part_length,
+                                       AllocationType allocation) {
   DCHECK_LE(Context::kTodoHeaderSize, size);
   DCHECK(IsAligned(size, kTaggedSize));
   DCHECK_LE(Context::MIN_CONTEXT_SLOTS, variadic_part_length);
@@ -1611,8 +1592,8 @@ Tagged<Context> Factory::NewContextInternal(DirectHandle<Map> map, int size,
   Tagged<Context> context = Cast<Context>(result);
   context->set_length(variadic_part_length);
   DCHECK_EQ(context->SizeFromMap(*map), size);
-  if (size > Context::kTodoHeaderSize) {
-    ObjectSlot start = context->RawField(Context::kTodoHeaderSize);
+  if (size > Context::kHeaderSize) {
+    ObjectSlot start = context->RawField(Context::kHeaderSize);
     ObjectSlot end = context->RawField(size);
     size_t slot_count = end - start;
     MemsetTagged(start, *undefined_value(), slot_count);
@@ -1656,9 +1637,9 @@ Handle<NativeContext> Factory::NewNativeContext() {
                  context_map, "native context map"));
   }
 
-  Tagged<NativeContext> context = Cast<NativeContext>(NewContextInternal(
-      context_map, NativeContext::kSize, NativeContext::NATIVE_CONTEXT_SLOTS,
-      AllocationType::kOld));
+  Tagged<NativeContext> context = Cast<NativeContext>(
+      NewRawContext(context_map, NativeContext::kSize,
+                    NativeContext::NATIVE_CONTEXT_SLOTS, AllocationType::kOld));
   DisallowGarbageCollection no_gc;
   contextful_meta_map->set_native_context(context);
   context_map->set_native_context(context);
@@ -1671,6 +1652,9 @@ Handle<NativeContext> Factory::NewNativeContext() {
   context->set_is_wasm_jspi_installed(Smi::zero());
   context->set_math_random_index(Smi::zero());
   context->set_serialized_objects(*empty_fixed_array());
+  for (int i = 0; i < V8_EMBEDDER_DATA_ARRAY_SIZE; i++) {
+    EmbedderDataSlot(context, i).Initialize(*undefined_value());
+  }
   context->init_microtask_queue(isolate(), nullptr);
   context->set_retained_maps(*empty_weak_array_list());
   return handle(context, isolate());
@@ -1681,9 +1665,9 @@ DirectHandle<Context> Factory::NewScriptContext(
   DCHECK(scope_info->is_script_scope());
   int variadic_part_length = scope_info->ContextLength();
   Tagged<Context> context =
-      NewContextInternal(direct_handle(outer->script_context_map(), isolate()),
-                         Context::SizeFor(variadic_part_length),
-                         variadic_part_length, AllocationType::kOld);
+      NewRawContext(direct_handle(outer->script_context_map(), isolate()),
+                    Context::SizeFor(variadic_part_length),
+                    variadic_part_length, AllocationType::kOld);
   DisallowGarbageCollection no_gc;
   context->set_scope_info(*scope_info);
   context->set_previous(*outer);
@@ -1702,7 +1686,7 @@ DirectHandle<Context> Factory::NewModuleContext(
   // TODO(v8:13567): Const tracking let in module contexts.
   DCHECK_EQ(scope_info->scope_type(), MODULE_SCOPE);
   int variadic_part_length = scope_info->ContextLength();
-  Tagged<Context> context = NewContextInternal(
+  Tagged<Context> context = NewRawContext(
       isolate()->module_context_map(), Context::SizeFor(variadic_part_length),
       variadic_part_length, AllocationType::kOld);
   DisallowGarbageCollection no_gc;
@@ -1728,8 +1712,8 @@ DirectHandle<Context> Factory::NewFunctionContext(
   }
   int variadic_part_length = scope_info->ContextLength();
   Tagged<Context> context =
-      NewContextInternal(map, Context::SizeFor(variadic_part_length),
-                         variadic_part_length, AllocationType::kYoung);
+      NewRawContext(map, Context::SizeFor(variadic_part_length),
+                    variadic_part_length, AllocationType::kYoung);
   DisallowGarbageCollection no_gc;
   context->set_scope_info(*scope_info);
   context->set_previous(*outer);
@@ -1754,7 +1738,7 @@ DirectHandle<Context> Factory::NewCatchContext(
   static_assert(Context::MIN_CONTEXT_SLOTS == Context::THROWN_OBJECT_INDEX);
   // TODO(ishell): Take the details from CatchContext class.
   int variadic_part_length = Context::MIN_CONTEXT_SLOTS + 1;
-  Tagged<Context> context = NewContextInternal(
+  Tagged<Context> context = NewRawContext(
       isolate()->catch_context_map(), Context::SizeFor(variadic_part_length),
       variadic_part_length, AllocationType::kYoung);
   DisallowGarbageCollection no_gc;
@@ -1776,9 +1760,9 @@ Handle<Context> Factory::NewDebugEvaluateContext(
   // TODO(ishell): Take the details from DebugEvaluateContextContext class.
   int variadic_part_length = Context::MIN_CONTEXT_EXTENDED_SLOTS + 1;
   Tagged<Context> context =
-      NewContextInternal(isolate()->debug_evaluate_context_map(),
-                         Context::SizeFor(variadic_part_length),
-                         variadic_part_length, AllocationType::kYoung);
+      NewRawContext(isolate()->debug_evaluate_context_map(),
+                    Context::SizeFor(variadic_part_length),
+                    variadic_part_length, AllocationType::kYoung);
   DisallowGarbageCollection no_gc;
   DCHECK_NEWLY_ALLOCATED_OBJECT_IS_YOUNG(isolate(), context);
   context->set_scope_info(*scope_info, SKIP_WRITE_BARRIER);
@@ -1797,7 +1781,7 @@ Handle<Context> Factory::NewWithContext(DirectHandle<Context> previous,
   DCHECK_EQ(scope_info->scope_type(), WITH_SCOPE);
   // TODO(ishell): Take the details from WithContext class.
   int variadic_part_length = Context::MIN_CONTEXT_EXTENDED_SLOTS;
-  Tagged<Context> context = NewContextInternal(
+  Tagged<Context> context = NewRawContext(
       isolate()->with_context_map(), Context::SizeFor(variadic_part_length),
       variadic_part_length, AllocationType::kYoung);
   DisallowGarbageCollection no_gc;
@@ -1813,7 +1797,7 @@ DirectHandle<Context> Factory::NewBlockContext(
   DCHECK_IMPLIES(scope_info->scope_type() != BLOCK_SCOPE,
                  scope_info->scope_type() == CLASS_SCOPE);
   int variadic_part_length = scope_info->ContextLength();
-  Tagged<Context> context = NewContextInternal(
+  Tagged<Context> context = NewRawContext(
       isolate()->block_context_map(), Context::SizeFor(variadic_part_length),
       variadic_part_length, AllocationType::kYoung);
   DisallowGarbageCollection no_gc;
@@ -1826,7 +1810,7 @@ DirectHandle<Context> Factory::NewBlockContext(
 DirectHandle<Context> Factory::NewBuiltinContext(
     DirectHandle<NativeContext> native_context, int variadic_part_length) {
   DCHECK_LE(Context::MIN_CONTEXT_SLOTS, variadic_part_length);
-  Tagged<Context> context = NewContextInternal(
+  Tagged<Context> context = NewRawContext(
       isolate()->function_context_map(), Context::SizeFor(variadic_part_length),
       variadic_part_length, AllocationType::kYoung);
   DisallowGarbageCollection no_gc;
@@ -1990,7 +1974,7 @@ DirectHandle<WasmTrustedInstanceData> Factory::NewWasmTrustedInstanceData() {
   Tagged<WasmTrustedInstanceData> result =
       TrustedCast<WasmTrustedInstanceData>(AllocateRawWithImmortalMap(
           WasmTrustedInstanceData::kSize, AllocationType::kTrusted,
-          read_only_roots().wasm_trusted_instance_data_map()));
+          read_only_roots().wasm_trusted_instance_data_map(), kDoubleAligned));
   DisallowGarbageCollection no_gc;
   // Published after fields are initialized on the caller side.
   result->InitDontPublish(isolate());
@@ -3189,13 +3173,6 @@ Handle<JSObject> Factory::NewError(DirectHandle<JSFunction> constructor,
       .ToHandleChecked();
 }
 
-DirectHandle<JSObject> Factory::ShadowRealmNewTypeErrorCopy(
-    DirectHandle<Object> original, MessageTemplate template_index,
-    base::Vector<const DirectHandle<Object>> args) {
-  return ErrorUtils::ShadowRealmConstructTypeErrorCopy(isolate(), original,
-                                                       template_index, args);
-}
-
 DirectHandle<Object> Factory::NewInvalidStringLengthError() {
   if (v8_flags.correctness_fuzzer_suppressions) {
     base::FatalNoSecurityImpact("Aborting on invalid string length");
@@ -3605,6 +3582,27 @@ Handle<JSObject> Factory::NewSlowJSObjectFromMap(DirectHandle<Map> map) {
   return NewSlowJSObjectFromMap(map, PropertyDictionary::kInitialCapacity);
 }
 
+Handle<JSObject> Factory::NewJSObjectForDeopt(DirectHandle<Map> map,
+                                              AllocationType allocation) {
+  DCHECK(IsJSObjectMap(*map));
+  int instance_size = map->instance_size();
+  DCHECK_GE(instance_size, JSObject::kHeaderSize);
+  DCHECK(IsAligned(instance_size, kTaggedSize));
+  Tagged<HeapObject> result = AllocateRaw(instance_size, allocation);
+  DisallowGarbageCollection no_gc;
+  result->set_map_after_allocation(isolate(), *map);
+  Tagged<JSObject> js_obj = Cast<JSObject>(result);
+  js_obj->set_raw_properties_or_hash(*empty_fixed_array(), SKIP_WRITE_BARRIER);
+  js_obj->RawField(offsetof(JSObject, elements_))
+      .Relaxed_Store(*empty_fixed_array());
+  int tagged_slots = (instance_size - JSObject::kHeaderSize) / kTaggedSize;
+  if (tagged_slots > 0) {
+    MemsetTagged(js_obj->RawField(JSObject::kHeaderSize),
+                 Smi::uninitialized_deserialization_value(), tagged_slots);
+  }
+  return handle(js_obj, isolate());
+}
+
 DirectHandle<JSObject> Factory::NewSlowJSObjectWithPropertiesAndElements(
     DirectHandle<JSPrototype> prototype, DirectHandle<HeapObject> properties,
     DirectHandle<FixedArrayBase> elements) {
@@ -3901,7 +3899,8 @@ DirectHandle<SourceTextModule> Factory::NewSourceTextModule(
   module->set_flags(0);
   module->set_has_toplevel_await(IsModuleWithTopLevelAwait(sfi->kind()));
   module->set_async_evaluation_ordinal(SourceTextModule::kNotAsyncEvaluated);
-  module->set_cycle_root(roots.the_hole_value(), SKIP_WRITE_BARRIER);
+  module->set_cycle_root(roots.the_hole_value(), kReleaseStore,
+                         SKIP_WRITE_BARRIER);
   module->set_async_parent_modules(roots.empty_array_list());
   module->set_pending_async_dependencies(0);
   return direct_handle(module, isolate());
@@ -3945,7 +3944,7 @@ Handle<JSArrayBuffer> Factory::NewJSArrayBuffer(
       isolate()->native_context()->array_buffer_fun()->initial_map(),
       isolate());
   ResizableFlag resizable_by_js = ResizableFlag{false};
-  if (backing_store->is_resizable_by_js()) {
+  if (backing_store && backing_store->is_resizable_by_js()) {
     resizable_by_js = ResizableFlag{true};
   }
   auto result = Cast<JSArrayBuffer>(
@@ -4079,10 +4078,18 @@ Handle<JSArrayBufferView> Factory::NewJSArrayBufferView(
     DirectHandle<Map> map, DirectHandle<FixedArrayBase> elements,
     DirectHandle<JSArrayBuffer> buffer, size_t byte_offset,
     size_t byte_length) {
-  if (!IsRabGsabTypedArrayElementsKind(map->elements_kind())) {
+  const bool is_on_heap_non_empty =
+      IsByteArray(*elements) && *elements != *empty_byte_array();
+  if (!IsRabGsabTypedArrayElementsKind(map->elements_kind()) &&
+      !is_on_heap_non_empty) {
     CHECK_LE(byte_length, buffer->GetByteLength());
     CHECK_LE(byte_offset, buffer->GetByteLength());
     CHECK_LE(byte_offset + byte_length, buffer->GetByteLength());
+  } else if (is_on_heap_non_empty) {
+    CHECK_EQ(byte_offset, 0u);
+    CHECK_EQ(buffer->GetByteLength(), 0u);
+    CHECK_LE(byte_length,
+             static_cast<size_t>(Cast<ByteArray>(*elements)->length().value()));
   }
 
   Handle<JSArrayBufferView> array_buffer_view =
@@ -4145,6 +4152,52 @@ Handle<JSTypedArray> Factory::NewJSTypedArray(
   raw->set_is_length_tracking(is_length_tracking);
   raw->set_is_backed_by_rab(is_backed_by_rab);
   return typed_array;
+}
+
+MaybeHandle<JSTypedArray> Factory::NewJSTypedArrayWithData(
+    ExternalArrayType type, const uint8_t* data, size_t length) {
+  size_t element_size;
+  ElementsKind elements_kind;
+  JSTypedArray::ForFixedTypedArray(type, &element_size, &elements_kind);
+
+  CHECK_LE(length, JSTypedArray::kMaxByteLength / element_size);
+  size_t byte_length = length * element_size;
+  DCHECK_IMPLIES(byte_length > 0, data != nullptr);
+
+  // Allocate small views on-heap in a ByteArray with an unbacked JSArrayBuffer
+  // to avoid off-heap BackingStore allocation and GC tracking.
+  if (JSTypedArray::kMaxSizeInHeap > 0 &&
+      byte_length <= JSTypedArray::kMaxSizeInHeap) {
+    DirectHandle<Map> map(
+        isolate()->raw_native_context()->TypedArrayElementsKindToCtorMap(
+            elements_kind),
+        isolate());
+    DirectHandle<JSArrayBuffer> buffer =
+        NewJSArrayBuffer(nullptr, AllocationType::kYoung);
+    DirectHandle<ByteArray> elements = NewByteArray(
+        static_cast<uint32_t>(byte_length), AllocationType::kYoung);
+    Handle<JSTypedArray> typed_array = Cast<JSTypedArray>(
+        NewJSArrayBufferView(map, elements, buffer, 0, byte_length));
+    DisallowGarbageCollection no_gc;
+    Tagged<JSTypedArray> raw = *typed_array;
+    raw->SetOnHeapDataPtr(isolate(), *elements, 0);
+    raw->set_length(length);
+    if (byte_length > 0) {
+      memcpy(raw->DataPtr(), data, byte_length);
+    }
+    return typed_array;
+  }
+
+  // Fall back to an uninitialized off-heap BackingStore for larger views.
+  DirectHandle<JSArrayBuffer> buffer;
+  if (!NewJSArrayBufferAndBackingStore(byte_length, InitializedFlag{false})
+           .ToHandle(&buffer)) {
+    return {};
+  }
+  if (byte_length > 0) {
+    memcpy(buffer->backing_store(), data, byte_length);
+  }
+  return NewJSTypedArray(type, buffer, 0, length);
 }
 
 Handle<JSDataViewOrRabGsabDataView> Factory::NewJSDataViewOrRabGsabDataView(
@@ -4571,17 +4624,6 @@ Handle<Map> Factory::ObjectLiteralMapFromCache(
   DCHECK(!map->is_dictionary_map());
   cache->set(number_of_properties, MakeWeak(*map));
   return map;
-}
-
-DirectHandle<MegaDomHandler> Factory::NewMegaDomHandler(
-    MaybeObjectDirectHandle accessor, MaybeObjectDirectHandle context) {
-  DirectHandle<Map> map = mega_dom_handler_map();
-  Tagged<MegaDomHandler> handler =
-      Cast<MegaDomHandler>(New(map, AllocationType::kOld));
-  DisallowGarbageCollection no_gc;
-  handler->set_accessor(*accessor, kReleaseStore);
-  handler->set_context(*context);
-  return direct_handle(handler, isolate());
 }
 
 Handle<LoadHandler> Factory::NewLoadHandler(int data_count,
@@ -5212,7 +5254,8 @@ Handle<JSFunction> Factory::JSFunctionBuilder::BuildRaw(
           function->set_dispatch_handle(dispatch_handle, mode);
           DCHECK(old_code->kind() == CodeKind::MAGLEV ||
                  old_code->kind() == CodeKind::TURBOFAN_JS);
-          if (!old_code->marked_for_deoptimization()) {
+          if (!old_code->marked_for_deoptimization() &&
+              !sfi_->optimization_disabled(old_code->kind())) {
             function->RequestOptimization(isolate, old_code->kind());
           }
         } else {

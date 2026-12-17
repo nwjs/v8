@@ -50,7 +50,6 @@
 #include "src/inspector/v8-debugger.h"
 #include "src/inspector/v8-inspector-impl.h"
 #include "src/inspector/v8-inspector-session-impl.h"
-#include "src/inspector/v8-serialization-duplicate-tracker.h"
 #include "src/inspector/v8-stack-trace-impl.h"
 #include "src/inspector/v8-value-utils.h"
 #include "src/inspector/value-mirror.h"
@@ -164,7 +163,7 @@ class InjectedScript::ProtocolPromiseHandler {
   static void thenCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
     PromiseHandlerTracker::Id handlerId =
         static_cast<PromiseHandlerTracker::Id>(
-            info.DataV2().As<v8::Value>().As<v8::Number>()->Value());
+            info.Data().As<v8::Value>().As<v8::Number>()->Value());
     PromiseHandlerTracker& handlerTracker =
         static_cast<V8InspectorImpl*>(
             v8::debug::GetInspector(info.GetIsolate()))
@@ -185,7 +184,7 @@ class InjectedScript::ProtocolPromiseHandler {
   static void catchCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
     PromiseHandlerTracker::Id handlerId =
         static_cast<PromiseHandlerTracker::Id>(
-            info.DataV2().As<v8::Value>().As<v8::Number>()->Value());
+            info.Data().As<v8::Value>().As<v8::Number>()->Value());
     PromiseHandlerTracker& handlerTracker =
         static_cast<V8InspectorImpl*>(
             v8::debug::GetInspector(info.GetIsolate()))
@@ -760,36 +759,12 @@ Response InjectedScript::wrapObjectMirror(
     if (customPreview) (*result)->setCustomPreview(std::move(customPreview));
   }
   if (wrapOptions.mode == WrapMode::kDeep) {
-    V8SerializationDuplicateTracker duplicateTracker{context};
-
-    std::unique_ptr<protocol::DictionaryValue> deepSerializedValueDict;
+    std::unique_ptr<protocol::Runtime::DeepSerializedValue> deepSerializedValue;
     response = mirror.buildDeepSerializedValue(
         context, wrapOptions.serializationOptions.maxDepth,
         wrapOptions.serializationOptions.additionalParameters.Get(
             m_context->isolate()),
-        duplicateTracker, &deepSerializedValueDict);
-    if (!response.IsSuccess()) return response;
-
-    String16 type;
-    deepSerializedValueDict->getString("type", &type);
-
-    std::unique_ptr<protocol::Runtime::DeepSerializedValue>
-        deepSerializedValue = protocol::Runtime::DeepSerializedValue::create()
-                                  .setType(type)
-                                  .build();
-
-    protocol::Value* maybeValue = deepSerializedValueDict->get("value");
-    if (maybeValue != nullptr) {
-      deepSerializedValue->setValue(maybeValue->clone());
-    }
-
-    int weakLocalObjectReference;
-    if (deepSerializedValueDict->getInteger("weakLocalObjectReference",
-                                            &weakLocalObjectReference)) {
-      deepSerializedValue->setWeakLocalObjectReference(
-          weakLocalObjectReference);
-    }
-
+        &deepSerializedValue);
     if (!response.IsSuccess()) return response;
     (*result)->setDeepSerializedValue(std::move(deepSerializedValue));
   }
@@ -980,6 +955,7 @@ Response InjectedScript::resolveCallArgument(
         value = unserializableValue;
       }
     }
+    v8::TryCatch tryCatch(m_context->isolate());
     if (!m_context->inspector()
              ->compileAndRunInternalScript(
                  m_context->context(), toV8String(m_context->isolate(), value))
@@ -1105,6 +1081,9 @@ Response InjectedScript::wrapEvaluateResult(
   Response response = Response::Success();
   if (throwOnSideEffect) {
     v8::TryCatch sideEffectTryCatch(m_context->isolate());
+    std::unique_ptr<protocol::Runtime::RemoteObject> wrappedException;
+    std::unique_ptr<protocol::Runtime::ExceptionDetails>
+        wrappedExceptionDetails;
     {
       v8::debug::SideEffectCheckScope sideEffectCheckScope(
           m_context->isolate());
@@ -1112,24 +1091,47 @@ Response InjectedScript::wrapEvaluateResult(
                             exception->IsNativeError()
                                 ? WrapOptions({WrapMode::kIdOnly})
                                 : WrapOptions({WrapMode::kPreview}),
-                            result);
+                            &wrappedException);
+      if (response.IsSuccess()) {
+        response = createExceptionDetails(tryCatch, objectGroup,
+                                          &wrappedExceptionDetails);
+      }
     }
     if (!response.IsSuccess()) {
-      if (sideEffectTryCatch.HasCaught()) {
-        v8::debug::SideEffectCheckScope sideEffectCheckScope(
-            m_context->isolate());
-        response = wrapObject(sideEffectTryCatch.Exception(), objectGroup,
-                              WrapOptions({WrapMode::kIdOnly}), result);
-        if (!response.IsSuccess()) return response;
-        return createExceptionDetails(sideEffectTryCatch, objectGroup,
-                                      exceptionDetails);
-      }
       if (sideEffectTryCatch.HasTerminated() ||
           !sideEffectTryCatch.CanContinue()) {
         return Response::ServerError("Execution was terminated");
       }
+      if (sideEffectTryCatch.HasCaught()) {
+        std::unique_ptr<protocol::Runtime::RemoteObject> fallbackException;
+        std::unique_ptr<protocol::Runtime::ExceptionDetails>
+            fallbackExceptionDetails;
+        {
+          v8::debug::SideEffectCheckScope sideEffectCheckScope(
+              m_context->isolate());
+          response =
+              wrapObject(sideEffectTryCatch.Exception(), objectGroup,
+                         WrapOptions({WrapMode::kIdOnly}), &fallbackException);
+          if (response.IsSuccess()) {
+            response = createExceptionDetails(sideEffectTryCatch, objectGroup,
+                                              &fallbackExceptionDetails);
+          }
+        }
+        if (!response.IsSuccess()) {
+          if (m_context->isolate()->IsExecutionTerminating()) {
+            return Response::ServerError("Execution was terminated");
+          }
+          return response;
+        }
+        *result = std::move(fallbackException);
+        *exceptionDetails = std::move(fallbackExceptionDetails);
+        return Response::Success();
+      }
       return response;
     }
+    *result = std::move(wrappedException);
+    *exceptionDetails = std::move(wrappedExceptionDetails);
+    return Response::Success();
   } else {
     response = wrapObject(exception, objectGroup,
                           exception->IsNativeError()
@@ -1327,21 +1329,21 @@ Response InjectedScript::bindRemoteObjectIfNeeded(
     const String16& groupName, protocol::Runtime::RemoteObject* remoteObject) {
   if (!remoteObject) return Response::Success();
   if (remoteObject->hasValue()) return Response::Success();
-  if (remoteObject->hasUnserializableValue()) return Response::Success();
-  if (remoteObject->getType() != RemoteObject::TypeEnum::Undefined) {
-    v8::Isolate* isolate = v8::Isolate::GetCurrent();
-    V8InspectorImpl* inspector =
-        static_cast<V8InspectorImpl*>(v8::debug::GetInspector(isolate));
-    std::shared_ptr<InspectedContext> inspectedContext =
-        inspector->getContext(InspectedContext::contextId(context));
-    std::shared_ptr<InjectedScript> injectedScript =
-        inspectedContext ? inspectedContext->getInjectedScript(sessionId)
-                         : nullptr;
-    if (!injectedScript) {
-      return Response::ServerError("Cannot find context with specified id");
-    }
-    remoteObject->setObjectId(injectedScript->bindObject(value, groupName));
+  // Primitives other than symbols are reported by value (in `deep`
+  // serialization mode in `deepSerializedValue`), so they get no object id.
+  if (value->IsPrimitive() && !value->IsSymbol()) return Response::Success();
+  v8::Isolate* isolate = v8::Isolate::GetCurrent();
+  V8InspectorImpl* inspector =
+      static_cast<V8InspectorImpl*>(v8::debug::GetInspector(isolate));
+  std::shared_ptr<InspectedContext> inspectedContext =
+      inspector->getContext(InspectedContext::contextId(context));
+  std::shared_ptr<InjectedScript> injectedScript =
+      inspectedContext ? inspectedContext->getInjectedScript(sessionId)
+                       : nullptr;
+  if (!injectedScript) {
+    return Response::ServerError("Cannot find context with specified id");
   }
+  remoteObject->setObjectId(injectedScript->bindObject(value, groupName));
   return Response::Success();
 }
 

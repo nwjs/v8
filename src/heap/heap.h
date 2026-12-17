@@ -89,7 +89,6 @@ using OutOfMemoryCallback = void (*)(void* data);
 namespace internal {
 
 namespace heap {
-class HeapTester;
 class TestMemoryAllocatorScope;
 }  // namespace heap
 
@@ -122,7 +121,6 @@ class LocalHeap;
 class YoungPendingAllocations;
 class SpaceWithLinearArea;
 class MemoryAllocator;
-class MemoryBalancer;
 class MutablePage;
 class MemoryMeasurement;
 class MemoryReducer;
@@ -357,9 +355,6 @@ class Heap final {
 
   // The minimum size of a HeapObject on the heap.
   static const int kMinObjectSizeInTaggedWords = 2;
-
-  V8_EXPORT_PRIVATE static size_t DefaultInitialOldGenerationSize(
-      uint64_t physical_memory);
 
 #if V8_OS_ANDROID
   V8_EXPORT_PRIVATE static bool IsHighEndAndroid(uint64_t physical_memory);
@@ -1438,6 +1433,8 @@ class Heap final {
 
   GCEpoch gc_count() const { return gc_count_; }
 
+  void reset_stress_compaction_gc_count() { stress_compaction_gc_count_ = 0; }
+
   bool is_current_gc_forced() const { return is_current_gc_forced_; }
 
   GarbageCollector current_or_last_garbage_collector() const {
@@ -2022,11 +2019,6 @@ class Heap final {
 
   void RecomputeLimits(GarbageCollector collector);
 
-  struct LimitsComputationResult {
-    size_t old_generation_allocation_limit;
-    size_t global_allocation_limit;
-  };
-
   // ===========================================================================
   // GC Tasks. =================================================================
   // ===========================================================================
@@ -2130,14 +2122,6 @@ class Heap final {
 
   size_t initial_max_old_generation_size_threshold_ = 0;
 
-  // True if initial heap size was provided by the embedder.
-  bool initial_size_overwritten_ = false;
-
-  // True if the old space size was preconfigured. This is different from
-  // initial_size_overwritten_ because it is not also minimum and because of
-  // different behavior in NotifyContextDisposed().
-  bool preconfigured_old_generation_size_ = false;
-
   // See HasHighYoungGenerationSurvivalRate().
   bool high_young_generation_survival_rate_ = false;
 
@@ -2230,6 +2214,10 @@ class Heap final {
 
   // How many gc happened.
   GCEpoch gc_count_ = kInitialGCEpoch;
+
+  // How many GCs happened since the last reset, used for --stress-compaction
+  // cadence.
+  uint32_t stress_compaction_gc_count_ = 0;
 
   // The number of Mark-Compact garbage collections that are considered as
   // ineffective. See IsIneffectiveMarkCompact() predicate.
@@ -2416,8 +2404,6 @@ class Heap final {
   // This field is used only when not running with MinorMS.
   ResizeNewSpaceMode resize_new_space_mode_ = ResizeNewSpaceMode::kNone;
 
-  std::unique_ptr<MemoryBalancer> mb_;
-
   class GCHintState {
    public:
     GCHintState(const double max_time_ms, const char* track_name,
@@ -2495,7 +2481,6 @@ class Heap final {
   template <typename ConcreteVisitor>
   friend class MarkingVisitorBase;
   friend class MarkCompactCollector;
-  friend class MemoryBalancer;
   friend class MinorGCJob;
   friend class MinorGCTaskObserver;
   friend class MinorMarkSweepCollector;
@@ -2533,8 +2518,6 @@ class Heap final {
   // The Isolate constructs us.
   friend class Isolate;
 
-  // Used in cctest and unittests.
-  friend class heap::HeapTester;
   FRIEND_TEST(SpacesTest, InlineAllocationObserverCadence);
   FRIEND_TEST(SpacesTest, AllocationObserver);
   FRIEND_TEST(MinimalStackTest, MinimalStackInTurbofanAllocate);

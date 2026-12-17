@@ -177,8 +177,8 @@ auto WasmWrapperTSGraphBuilder<Assembler>::ToJS(OpIndex ret,
 
   // We have to unshare shared strings before passing them to JS.
   if (can_be_shared_string) {
-    V<Word32> is_string = __ Uint32LessThan(
-        instance_type, __ Word32Constant(FIRST_NONSTRING_TYPE));
+    V<Word32> is_string =
+        __ Uint32LessThan(instance_type, FIRST_NONSTRING_TYPE);
     GOTO_IF(is_string, runtime);
   }
 
@@ -313,16 +313,14 @@ auto WasmWrapperTSGraphBuilder<Assembler>::BuildJSToWasmWrapper(
     }
   } else {
     // Create the js_closure and js_context parameters.
-    js_closure = __ Parameter(compiler::Linkage::kJSCallClosureParamIndex,
-                              RegisterRepresentation::Tagged());
-    js_context = __ Parameter(
-        compiler::Linkage::GetJSCallContextParamIndex(wasm_param_count + 1),
-        RegisterRepresentation::Tagged());
+    js_closure = __ template Parameter<JSFunction>(
+        compiler::Linkage::kJSCallClosureParamIndex);
+    js_context = __ template Parameter<Context>(
+        compiler::Linkage::GetJSCallContextParamIndex(wasm_param_count + 1));
 
     // Prepare Param() nodes.
     for (int i = 0; i < wasm_param_count; ++i) {
-      params[i] =
-          __ Parameter(i + param_offset, RegisterRepresentation::Tagged());
+      params[i] = __ template Parameter<Object>(i + param_offset);
     }
   }
 
@@ -350,11 +348,10 @@ auto WasmWrapperTSGraphBuilder<Assembler>::BuildJSToWasmWrapper(
   if (!is_inlining_into_js_) {
     DCHECK(js_closure.valid());
     V<SharedFunctionInfo> sfi = LoadSharedFunctionInfo(js_closure);
-    V<WasmFunctionData> function_data =
-        V<WasmFunctionData>::Cast(__ LoadTrustedPointer(
-            sfi, LoadOp::Kind::TaggedBase().Immutable(),
-            kWasmExportedFunctionDataTrustedPointerTag,
-            offsetof(SharedFunctionInfo, trusted_function_data_)));
+    V<WasmFunctionData> function_data = __ template LoadTrustedPointer<
+        kWasmExportedFunctionDataTrustedPointerTag>(
+        sfi, LoadOp::Kind::TaggedBase().Immutable(),
+        offsetof(SharedFunctionInfo, trusted_function_data_));
     internal = V<WasmInternalFunction>::Cast(__ LoadProtectedPointerField(
         function_data, LoadOp::Kind::TaggedBase().Immutable(),
         offsetof(WasmFunctionData, protected_internal_)));
@@ -437,7 +434,7 @@ void WasmWrapperTSGraphBuilder<Assembler>::BuildWasmToJSWrapper(
 
   __ Bind(__ NewBlock());
   base::SmallVector<OpIndex, 16> wasm_params(wasm_count);
-  OpIndex ref = __ Parameter(0, RegisterRepresentation::Tagged());
+  V<WasmImportData> ref = __ template Parameter<WasmImportData>(0);
   for (int i = 0; i < wasm_count; ++i) {
     RegisterRepresentation rep = this->RepresentationFor(sig_->GetParam(i));
     wasm_params[i] = (__ Parameter(1 + i, rep));
@@ -479,8 +476,7 @@ void WasmWrapperTSGraphBuilder<Assembler>::BuildWasmToJSWrapper(
     // before entering the wasm-to-js wrapper, which means that there are JS
     // frames in the current suspender. JS frames cannot be suspended, so
     // trap.
-    OpIndex active_stack_has_js_frames =
-        __ WordPtrEqual(__ IntPtrConstant(0), old_sp);
+    OpIndex active_stack_has_js_frames = __ WordPtrEqual(0, old_sp);
     IF (active_stack_has_js_frames) {
       __ WasmCallRuntime(__ phase_zone(), Runtime::kThrowWasmJSPISuspendError,
                          {}, native_context);
@@ -492,7 +488,7 @@ void WasmWrapperTSGraphBuilder<Assembler>::BuildWasmToJSWrapper(
       OpIndex isolate = __ IsolateField(IsolateFieldId::kIsolateAddress);
       auto sig = FixedSizeSignature<MachineType>::Returns(MachineType::Int32())
                      .Params(MachineType::Pointer());
-      OpIndex has_js_frames = this->CallC(
+      OpIndex has_js_frames = __ CallC(
           &sig, ExternalReference::wasm_suspender_has_js_frames(), {isolate});
       IF (has_js_frames) {
         __ WasmCallRuntime(__ phase_zone(), Runtime::kThrowWasmJSPISuspendError,
@@ -549,7 +545,9 @@ void WasmWrapperTSGraphBuilder<Assembler>::BuildWasmToJSWrapper(
     // =======================================================================
     // === JS Functions ======================================================
     // =======================================================================
-    case wasm::ImportCallKind::kJSFunction: {
+    case wasm::ImportCallKind::kJSFunctionUndefinedReceiver:
+    case wasm::ImportCallKind::kJSFunctionSameRealmReceiver:
+    case wasm::ImportCallKind::kJSFunctionCrossRealmReceiver: {
       auto call_descriptor = compiler::Linkage::GetJSCallDescriptor(
           __ graph_zone(), false, pushed_count + 1,
           JSParameterCount(expected_arity), CallDescriptor::kNoFlags);
@@ -558,9 +556,8 @@ void WasmWrapperTSGraphBuilder<Assembler>::BuildWasmToJSWrapper(
           compiler::LazyDeoptOnThrow{false}, __ graph_zone());
 
       V<Context> callee_context = LoadContextFromJSFunction(callable_node);
-      // Determine receiver at runtime.
-      args[0] =
-          BuildReceiverNode(callable_node, callee_context, undefined_node);
+      args[0] = BuildReceiverNode(kind, native_context, callee_context,
+                                  undefined_node);
       DCHECK_EQ(pos, pushed_count + 1);
       args[pos++] = undefined_node;  // new target
       args[pos++] =
@@ -651,9 +648,8 @@ void WasmWrapperTSGraphBuilder<Assembler>::BuildWasmToJSWrapper(
 template <typename Assembler>
 void WasmWrapperTSGraphBuilder<Assembler>::BuildWasmStackEntryWrapper() {
   __ Bind(__ NewBlock());
-  V<WordPtr> stack_metadata =
-      __ Parameter(0, RegisterRepresentation::WordPtr());
-  V<WordPtr> arg_buffer = __ Parameter(1, RegisterRepresentation::WordPtr());
+  V<WordPtr> stack_metadata = __ template Parameter<WordPtr>(0);
+  V<WordPtr> arg_buffer = __ template Parameter<WordPtr>(1);
   V<WasmFuncRef> func_ref =
       __ Load(stack_metadata, LoadOp::Kind::RawAligned(),
               MemoryRepresentation::UncompressedTaggedPointer(),
@@ -668,8 +664,8 @@ void WasmWrapperTSGraphBuilder<Assembler>::BuildWasmStackEntryWrapper() {
           func_ref, LoadOp::Kind::TaggedBase().Immutable()));
 
   base::Vector<OpIndex> args =
-      __ phase_zone()
-          -> template AllocateVector<OpIndex>(1 + sig_->parameter_count());
+      __ phase_zone()->template AllocateVector<OpIndex>(
+          1 + sig_->parameter_count());
   args[0] = instance;
   // Unpack continuation params.
   IterateWasmFXArgBuffer(sig_->parameters(), [&](size_t index, int offset) {
@@ -683,7 +679,7 @@ void WasmWrapperTSGraphBuilder<Assembler>::BuildWasmStackEntryWrapper() {
   });
 
   base::Vector<OpIndex> returns =
-      __ phase_zone() -> template AllocateVector<OpIndex>(sig_->return_count());
+      __ phase_zone()->template AllocateVector<OpIndex>(sig_->return_count());
   BuildCallWasmFromWrapper(__ phase_zone(), sig_, target, args, returns, {},
                            compiler::LazyDeoptOnThrow{false});
 
@@ -710,12 +706,11 @@ void WasmWrapperTSGraphBuilder<Assembler>::BuildWasmStackEntryWrapper() {
 template <typename Assembler>
 void WasmWrapperTSGraphBuilder<Assembler>::BuildCapiCallWrapper() {
   __ Bind(__ NewBlock());
-  base::SmallVector<OpIndex, 8> incoming_params;
-  // Instance.
-  incoming_params.push_back(__ Parameter(0, RegisterRepresentation::Tagged()));
+  V<WasmImportData> import_data = __ template Parameter<WasmImportData>(0);
   // Wasm parameters.
+  base::SmallVector<OpIndex, 8> wasm_params;
   for (int i = 0; i < static_cast<int>(sig_->parameter_count()); ++i) {
-    incoming_params.push_back(
+    wasm_params.push_back(
         __ Parameter(i + 1, this->RepresentationFor(sig_->GetParam(i))));
   }
   // Store arguments on our stack, then align the stack for calling to C.
@@ -736,19 +731,17 @@ void WasmWrapperTSGraphBuilder<Assembler>::BuildCapiCallWrapper() {
   int offset = 0;
   for (size_t i = 0; i < sig_->parameter_count(); ++i) {
     CanonicalValueType type = sig_->GetParam(i);
-    // Start from the parameter with index 1 to drop the instance_node.
-    SafeStore(offset, type, values, incoming_params[i + 1]);
+    SafeStore(offset, type, values, wasm_params[i]);
     offset += type.value_kind_full_size();
   }
 
-  V<Object> function_node = __ LoadTaggedField(
-      incoming_params[0], offsetof(WasmImportData, callable_));
+  V<Object> function_node =
+      __ LoadTaggedField(import_data, offsetof(WasmImportData, callable_));
   V<HeapObject> shared = LoadSharedFunctionInfo(function_node);
-  V<WasmFunctionData> function_data =
-      V<WasmFunctionData>::Cast(__ LoadTrustedPointer(
+  V<WasmCapiFunctionData> function_data =
+      __ template LoadTrustedPointer<kWasmCapiFunctionDataTrustedPointerTag>(
           shared, LoadOp::Kind::TaggedBase(),
-          kWasmCapiFunctionDataTrustedPointerTag,
-          offsetof(SharedFunctionInfo, trusted_function_data_)));
+          offsetof(SharedFunctionInfo, trusted_function_data_));
   V<Object> host_data_foreign = __ LoadTaggedField(
       function_data, offsetof(WasmCapiFunctionData, embedder_data_));
 
@@ -758,27 +751,28 @@ void WasmWrapperTSGraphBuilder<Assembler>::BuildCapiCallWrapper() {
            MemoryRepresentation::UintPtr(), compiler::kNoWriteBarrier);
 
   V<WordPtr> call_target =
-      BuildLoadCallTargetFromExportedFunctionData(function_data);
+      BuildLoadCallTargetFromCapiFunctionData(function_data);
 
   // Parameters: Address host_data_foreign, Address arguments.
   auto host_sig =
       FixedSizeSignature<MachineType>::Returns(MachineType::Pointer())
           .Params(MachineType::AnyTagged(), MachineType::Pointer());
   OpIndex return_value =
-      this->CallC(&host_sig, call_target, {host_data_foreign, values});
+      __ CallC(&host_sig, call_target, {host_data_foreign, values});
 
-  IF_NOT (__ WordPtrEqual(return_value, __ IntPtrConstant(0))) {
+  IF_NOT (__ WordPtrEqual(return_value, 0)) {
     WasmRethrowExplicitContextDescriptor interface_descriptor;
     auto call_descriptor = compiler::Linkage::GetStubCallDescriptor(
         __ graph_zone(), interface_descriptor,
-        interface_descriptor.GetStackParameterCount(), CallDescriptor::kNoFlags,
-        Operator::kNoProperties, StubCallMode::kCallBuiltinPointer);
+        WasmRethrowExplicitContextDescriptor::GetStackParameterCount(),
+        CallDescriptor::kNoFlags, Operator::kNoProperties,
+        StubCallMode::kCallBuiltinPointer);
     const TSCallDescriptor* ts_call_descriptor = TSCallDescriptor::Create(
         call_descriptor, compiler::CanThrow{true},
         compiler::LazyDeoptOnThrow{false}, __ graph_zone());
     OpIndex rethrow_call_target =
         GetTargetForBuiltinCall(Builtin::kWasmRethrowExplicitContext);
-    V<Context> context = __ Load(incoming_params[0], LoadOp::Kind::TaggedBase(),
+    V<Context> context = __ Load(import_data, LoadOp::Kind::TaggedBase(),
                                  MemoryRepresentation::TaggedPointer(),
                                  offsetof(WasmImportData, native_context_));
     __ Call(rethrow_call_target, {return_value, context}, ts_call_descriptor);
@@ -806,15 +800,14 @@ template <typename Assembler>
 void WasmWrapperTSGraphBuilder<Assembler>::BuildCWasmEntryWrapper() {
   __ Bind(__ NewBlock());
 
-  V<Word32> code_entry = __ Parameter(wasm::CWasmEntryParameters::kCodeEntry,
-                                      RegisterRepresentation::Word32());
-  V<Object> object_ref = __ Parameter(wasm::CWasmEntryParameters::kObjectRef,
-                                      RegisterRepresentation::Tagged());
-  V<WordPtr> arg_buffer =
-      __ Parameter(wasm::CWasmEntryParameters::kArgumentsBuffer,
-                   RegisterRepresentation::WordPtr());
-  V<WordPtr> c_entry_fp = __ Parameter(wasm::CWasmEntryParameters::kCEntryFp,
-                                       RegisterRepresentation::WordPtr());
+  V<Word32> code_entry =
+      __ template Parameter<Word32>(wasm::CWasmEntryParameters::kCodeEntry);
+  V<WasmInstanceObject> object_ref = __ template Parameter<WasmInstanceObject>(
+      wasm::CWasmEntryParameters::kObjectRef);
+  V<WordPtr> arg_buffer = __ template Parameter<WordPtr>(
+      wasm::CWasmEntryParameters::kArgumentsBuffer);
+  V<WordPtr> c_entry_fp =
+      __ template Parameter<WordPtr>(wasm::CWasmEntryParameters::kCEntryFp);
 
   V<WordPtr> fp_value = __ FramePointer();
   __ Store(fp_value, c_entry_fp, StoreOp::Kind::RawAligned(),
@@ -825,11 +818,10 @@ void WasmWrapperTSGraphBuilder<Assembler>::BuildCWasmEntryWrapper() {
   base::SmallVector<OpIndex, 16> args(wasm_arg_count + 1);  // +1 for instance.
 
   size_t pos = 0;
-  V<WasmTrustedInstanceData> instance_data = V<WasmTrustedInstanceData>::Cast(
-      __ LoadTrustedPointer(V<HeapObject>::Cast(object_ref),
-                            LoadOp::Kind::TaggedBase().Immutable(),
-                            kWasmTrustedInstanceDataTrustedPointerTag,
-                            offsetof(WasmInstanceObject, trusted_data_)));
+  V<WasmTrustedInstanceData> instance_data =
+      __ template LoadTrustedPointer<kWasmTrustedInstanceDataTrustedPointerTag>(
+          object_ref, LoadOp::Kind::TaggedBase().Immutable(),
+          offsetof(WasmInstanceObject, trusted_data_));
   args[pos++] = instance_data;
 
   int offset = 0;
@@ -880,8 +872,7 @@ void WasmWrapperTSGraphBuilder<Assembler>::BuildJSFastApiCallWrapper(
     DirectHandle<JSReceiver> callable) {
   __ Bind(__ NewBlock());
 
-  V<WasmImportData> import_data =
-      __ Parameter(0, RegisterRepresentation::Tagged());
+  V<WasmImportData> import_data = __ template Parameter<WasmImportData>(0);
   base::SmallVector<OpIndex, 16> wasm_params;
   for (size_t i = 0; i < sig_->parameter_count(); ++i) {
     wasm_params.push_back(__ Parameter(
@@ -955,8 +946,8 @@ void WasmWrapperTSGraphBuilder<Assembler>::BuildJSFastApiCallWrapper(
   }
 
   const compiler::turboshaft::FastApiCallParameters* params =
-      compiler::turboshaft::FastApiCallParameters::Create(call_function,
-                                                          __ graph_zone());
+      compiler::turboshaft::FastApiCallParameters::Create(
+          call_function, FeedbackSource(), __ graph_zone());
 
   // It doesn't really matter what we put into {out_reps}, because we have the
   // FastApiCallLoweringReducer in the assembler stack, and it lowers the node
@@ -968,8 +959,9 @@ void WasmWrapperTSGraphBuilder<Assembler>::BuildJSFastApiCallWrapper(
       return_type, params->c_signature()->GetInt64Representation()));
 
   V<Tuple<Word32, Any>> fast_call_result =
-      __ FastApiCall(OpIndex::Invalid(), api_data_argument, native_context,
-                     base::VectorOf(args), params, base::VectorOf(out_reps));
+      __ FastApiCall(OpIndex::Invalid(), OptionalV<EagerFrameState>::Nullopt(),
+                     api_data_argument, native_context, base::VectorOf(args),
+                     params, base::VectorOf(out_reps));
 
   // Projection<0> indicates parameter conversion errors. For Wasm, we only
   // choose to use Fast API Calls when parameter conversion cannot fail, so

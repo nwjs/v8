@@ -28,6 +28,7 @@ struct WasmInlinedFunctionData {
   V<EagerFrameState> js_caller_frame_state;
   Handle<SharedFunctionInfo> shared_fct_info;
   SourcePosition call_pos;
+  bool has_break_on_entry = false;
 };
 
 struct WasmBodyInliningResult {
@@ -191,10 +192,9 @@ class WasmWrapperTSGraphBuilder : public wasm::WasmGraphBuilderBase<Assembler> {
     // Bail out for read-only objects.
     V<Word32> lower32 =
         __ TruncateWordPtrToWord32(__ BitcastTaggedToWordPtr(input));
-    GOTO_IF(
-        __ Uint32LessThan(lower32, __ Word32Constant(static_cast<uint32_t>(
-                                       kContiguousReadOnlyReservationSize))),
-        done, input);
+    GOTO_IF(__ Uint32LessThan(lower32, static_cast<uint32_t>(
+                                           kContiguousReadOnlyReservationSize)),
+            done, input);
     // Bail out for already-shared objects.
     V<WordPtr> flags = __ LoadPageFlags(input);
     V<WordPtr> page_flags = __ WordPtrBitwiseAnd(
@@ -232,8 +232,7 @@ class WasmWrapperTSGraphBuilder : public wasm::WasmGraphBuilderBase<Assembler> {
         TSA_DCHECK(
             this,
             __ Uint32LessThanOrEqual(
-                __ Word32Constant(
-                    static_cast<uint32_t>(kContiguousReadOnlyReservationSize)),
+                static_cast<uint32_t>(kContiguousReadOnlyReservationSize),
                 __ TruncateWordPtrToWord32(__ BitcastTaggedToWordPtr(input))));
       }
 #endif  // CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
@@ -771,35 +770,29 @@ class WasmWrapperTSGraphBuilder : public wasm::WasmGraphBuilderBase<Assembler> {
         compiler::AccessBuilder::ForJSFunctionSharedFunctionInfo());
   }
 
-  V<Object> BuildReceiverNode(V<JSFunction> callable_node,
+  V<Object> BuildReceiverNode(wasm::ImportCallKind kind,
+                              V<Context> importer_native_context,
                               V<Context> callee_context,
                               V<Undefined> undefined_node) {
-    // Check function strict bit.
-    V<SharedFunctionInfo> shared_function_info =
-        LoadSharedFunctionInfo(callable_node);
-    OpIndex flags = __ Load(shared_function_info, LoadOp::Kind::TaggedBase(),
-                            MemoryRepresentation::Int32(),
-                            offsetof(SharedFunctionInfo, flags_));
-    OpIndex strict_check = __ Word32BitwiseAnd(
-        flags,
-        __ Word32Constant(SharedFunctionInfo::Flags::IsNativeBit::kMask |
-                          SharedFunctionInfo::Flags::IsStrictBit::kMask));
-
-    // Load global receiver if sloppy else use undefined.
-    ScopedVar<Object> strict_d(this, OpIndex::Invalid());
-    IF (strict_check) {
-      strict_d = undefined_node;
-    } ELSE {
-      V<Map> context_map = LoadMap(callee_context);
-      V<NativeContext> callee_native_context =
-          __ template LoadField<NativeContext>(
-              context_map, compiler::AccessBuilder::ForMapNativeContext());
-      strict_d = __ template LoadField<Object>(
-          callee_native_context,
-          compiler::AccessBuilder::ForContextSlotKnownPointer(
-              Context::GLOBAL_PROXY_INDEX));
+    V<Context> callee_native_context;
+    switch (kind) {
+      case wasm::ImportCallKind::kJSFunctionUndefinedReceiver:
+        return undefined_node;
+      case wasm::ImportCallKind::kJSFunctionSameRealmReceiver:
+        callee_native_context = importer_native_context;
+        break;
+      case wasm::ImportCallKind::kJSFunctionCrossRealmReceiver:
+        callee_native_context = __ template LoadField<NativeContext>(
+            LoadMap(callee_context),
+            compiler::AccessBuilder::ForMapNativeContext());
+        break;
+      default:
+        UNREACHABLE();
     }
-    return strict_d;
+    return __ template LoadField<Object>(
+        callee_native_context,
+        compiler::AccessBuilder::ForContextSlotKnownPointer(
+            Context::GLOBAL_PROXY_INDEX));
   }
 
   V<Context> LoadContextFromJSFunction(V<JSFunction> js_function) {
@@ -847,12 +840,18 @@ class WasmWrapperTSGraphBuilder : public wasm::WasmGraphBuilderBase<Assembler> {
         isolate, LoadOp::Kind::RawAligned().NotLoadEliminable(),
         MemoryRepresentation::Uint32(), Isolate::promise_hook_flags_offset());
     // LINT.IfChange(PromiseHookFlags)
+#ifdef V8_ENABLE_PROMISE_HOOKS
     constexpr uint32_t kHookMask =
         Isolate::PromiseHookFields::HasIsolatePromiseHook::kMask |
         Isolate::PromiseHookFields::HasAsyncEventDelegate::kMask |
         Isolate::PromiseHookFields::IsDebugActive::kMask;
-    // LINT.ThenChange(../../codegen/code-stub-assembler.cc:PromiseHookFlags)
     V<Word32> needs_hook = __ Word32BitwiseAnd(promise_hook_flags, kHookMask);
+#else
+    // Without V8_ENABLE_PROMISE_HOOKS, only HasAsyncEventDelegate and
+    // IsDebugActive can ever be set in promise_hook_flags_.
+    V<Word32> needs_hook = promise_hook_flags;
+#endif  // V8_ENABLE_PROMISE_HOOKS
+    // LINT.ThenChange(../../codegen/code-stub-assembler.cc:PromiseHookFlags)
 
     ScopedVar<Object> var_throwaway(this, __ UndefinedConstant());
     IF (UNLIKELY(needs_hook)) {
@@ -906,8 +905,8 @@ class WasmWrapperTSGraphBuilder : public wasm::WasmGraphBuilderBase<Assembler> {
     __ Store(base, value, store_kind, rep, compiler::kNoWriteBarrier, offset);
   }
 
-  V<WordPtr> BuildLoadCallTargetFromExportedFunctionData(
-      V<WasmFunctionData> function_data) {
+  V<WordPtr> BuildLoadCallTargetFromCapiFunctionData(
+      V<WasmCapiFunctionData> function_data) {
     // TODO(sroettger): this code should do a signature check, but it's only
     // used for CAPI.
     V<WasmInternalFunction> internal =

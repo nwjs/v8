@@ -38,7 +38,7 @@ TracedHandles::AllocateNodeUnchecked() {
   auto* node = block->AllocateNode();
   DCHECK(node->IsMetadataCleared());
   if (V8_UNLIKELY(block->IsFull())) {
-    usable_blocks_.Remove(block);
+    TracedNodeBlock::UsableList::Remove(block);
   }
   used_nodes_++;
   return std::make_pair(block, node);
@@ -135,7 +135,7 @@ FullObjectSlot TracedHandles::Create(
     num_young_blocks_++;
   }
   if (needs_black_allocation) {
-    WriteBarrier::MarkingFromTracedHandle(object);
+    WriteBarrier::MarkingFromTracedHandle(isolate_, object);
   }
 #ifdef VERIFY_HEAP
   if (i::v8_flags.verify_heap) {

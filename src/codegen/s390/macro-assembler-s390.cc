@@ -542,6 +542,35 @@ void MacroAssembler::RotateInsertSelectBits(Register dst, Register src,
     risbg(dst, src, startBit, endBit, shiftAmt);
 }
 
+void MacroAssembler::RotateLeft(Register dst, Register src, Register shiftReg,
+                                const Operand& shiftAmt) {
+  rllg(dst, src, shiftReg, shiftAmt);
+}
+
+void MacroAssembler::RotateLeft(Register dst, Register src,
+                                const Operand& shiftAmt) {
+  RotateLeft(dst, src, r0, shiftAmt);
+}
+
+void MacroAssembler::RotateRight(Register dst, Register src, Register shiftReg,
+                                 const Operand& shiftAmt) {
+  if (shiftReg == r0) {
+    RotateLeft(dst, src, r0, Operand(64 - shiftAmt.immediate()));
+    return;
+  }
+
+  // Rotate right by (reg + imm) = rotate left by (-reg - imm).
+  UseScratchRegisterScope temps(this);
+  Register scratch = temps.Acquire();
+  lcgr(scratch, shiftReg);
+  RotateLeft(dst, src, scratch, Operand(-shiftAmt.immediate()));
+}
+
+void MacroAssembler::RotateRight(Register dst, Register src,
+                                 const Operand& shiftAmt) {
+  RotateRight(dst, src, r0, shiftAmt);
+}
+
 void MacroAssembler::BranchRelativeOnIdxHighP(Register dst, Register inc,
                                               Label* L) {
   brxhg(dst, inc, L);
@@ -2507,6 +2536,16 @@ void MacroAssembler::CheckPageFlag(
   }
 }
 
+void MacroAssembler::JumpIfMarking(Label* is_marking) {
+  DCHECK(root_array_available());
+  UseScratchRegisterScope temps(this);
+  Register scratch = temps.Acquire();
+  LoadU8(scratch,
+         MemOperand(kRootRegister, IsolateData::is_marking_flag_offset()));
+  CmpU64(scratch, Operand(0));
+  bne(is_marking);
+}
+
 Register GetRegisterThatIsNotOneOf(Register reg1, Register reg2, Register reg3,
                                    Register reg4, Register reg5,
                                    Register reg6) {
@@ -4061,10 +4100,11 @@ void MacroAssembler::LoadF64(DoubleRegister dst, const MemOperand& mem) {
 // Load Single Precision (32-bit) Floating Point number from memory
 void MacroAssembler::LoadF32(DoubleRegister dst, const MemOperand& mem) {
   if (is_uint12(mem.offset())) {
-    le_z(dst, mem);
+    lde(dst, mem);
   } else {
     DCHECK(is_int20(mem.offset()));
     ley(dst, mem);
+    lder(dst, dst);
   }
 }
 

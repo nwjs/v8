@@ -516,10 +516,11 @@ Handle<Cell> Module::GetModuleNamespaceCell(Isolate* isolate,
     return handle(Cast<Cell>(maybe_cell), isolate);
   }
   Handle<Cell> cell = isolate->factory()->NewCell();
+  // Background compiler threads read the cell (see ExportsFinalized).
   if (phase == ModuleImportPhase::kEvaluation) {
-    module->set_module_namespace(*cell);
+    module->set_module_namespace(*cell, kReleaseStore);
   } else {
-    module->set_deferred_module_namespace(*cell);
+    module->set_deferred_module_namespace(*cell, kReleaseStore);
   }
   return cell;
 }
@@ -581,7 +582,10 @@ DirectHandle<JSModuleNamespace> Module::GetModuleNamespace(
           ? isolate->factory()->NewJSModuleNamespace()
           : isolate->factory()->NewJSDeferredModuleNamespace();
   ns->set_module(*module);
-  ns_cell->set_value(*ns);
+  // This finalizes the exports (see ExportsFinalized): the star exports were
+  // fetched above, and the release store publishes the table to background
+  // compiler threads.
+  ns_cell->set_value(*ns, kReleaseStore);
 
   // Create the properties in the namespace object. Transition the object
   // to dictionary mode so that property addition is faster.
@@ -617,7 +621,7 @@ DirectHandle<JSModuleNamespace> Module::GetModuleNamespace(
 
   DirectHandle<PrototypeInfo> proto_info =
       Map::GetOrCreatePrototypeInfo(ns, isolate);
-  proto_info->set_module_namespace(*ns);
+  proto_info->set_module_namespace(*ns, kReleaseStore);
   return ns;
 }
 
@@ -717,7 +721,11 @@ bool JSDeferredModuleNamespace::TriggersEvaluation(LookupIterator* it) {
     if (*name == ReadOnlyRoots(isolate).then_string() || IsSymbol(*name)) {
       return false;
     }
-    return ns->module()->status() != Module::kEvaluated;
+    // Evaluation can only be skipped once the module's whole strongly
+    // connected component evaluated successfully. Until then
+    // EvaluateModuleSync has to run, as it throws if the cycle root of an
+    // already evaluated module is still evaluating asynchronously or failed.
+    return !ns->module()->IsSCCEvaluatedSuccessfully();
   }
 
   return false;
@@ -762,6 +770,31 @@ Maybe<bool> JSModuleNamespace::DefineOwnProperty(
   }
 
   return Just(true);
+}
+
+bool Module::IsSCCEvaluatedSuccessfully() const {
+  DisallowGarbageCollection no_gc;
+  if (status(kRelaxedLoad) != kEvaluated) return false;
+  // A synthetic module has no dependencies, so it is its own cycle root.
+  Tagged<SourceTextModule> source_text_module;
+  if (!TryCast(Tagged<Module>(this), &source_text_module)) return true;
+  // On the main thread an evaluated module always has a cycle root. A
+  // background thread can still observe the hole here, as the relaxed status
+  // load above is not ordered with the store to the cycle root.
+  Tagged<SourceTextModule> cycle_root;
+  if (!TryCast(source_text_module->cycle_root(kAcquireLoad), &cycle_root)) {
+    return false;
+  }
+  return cycle_root->status(kRelaxedLoad) == kEvaluated;
+}
+
+Module::Status Module::GetCycleRootStatus() const {
+  DisallowGarbageCollection no_gc;
+  Tagged<SourceTextModule> source_text_module;
+  if (!TryCast(Tagged<Module>(this), &source_text_module)) return status();
+  Tagged<SourceTextModule> cycle_root;
+  if (!TryCast(source_text_module->cycle_root(), &cycle_root)) return status();
+  return cycle_root->status();
 }
 
 bool Module::IsGraphAsync(Isolate* isolate) const {

@@ -169,6 +169,12 @@ class FactoryBase {
       DirectHandle<Map> map, uint32_t length,
       AllocationType allocation = AllocationType::kYoung);
 
+  // Allocates a fixed array-like object with given map, with all elements
+  // set to {filler}, which must be in read-only space. {length} must be > 0.
+  Handle<FixedArray> NewFixedArrayWithFiller(
+      DirectHandle<Map> map, uint32_t length, DirectHandle<HeapObject> filler,
+      AllocationType allocation = AllocationType::kYoung);
+
   // Allocate a new fixed array with non-existing entries (the hole).
   Handle<FixedArray> NewFixedArrayWithHoles(
       uint32_t length, AllocationType allocation = AllocationType::kYoung);
@@ -257,9 +263,12 @@ class FactoryBase {
       DirectHandle<UnionOf<String, Undefined>> source, int script_id,
       ScriptEventType event_type = ScriptEventType::kCreate);
 
+  // Allocates SloppyArgumentsElements with all mapped entries set to the hole
+  // (unmapped). If |context| or |arguments| is empty, the corresponding slot is
+  // filled with undefined and must be initialized by the caller before use.
   DirectHandle<SloppyArgumentsElements> NewSloppyArgumentsElements(
-      uint32_t length, DirectHandle<Context> context,
-      DirectHandle<FixedArray> arguments,
+      uint32_t length, MaybeDirectHandle<Context> context,
+      MaybeDirectHandle<FixedArray> arguments,
       AllocationType allocation = AllocationType::kYoung);
   DirectHandle<ArrayList> NewArrayList(
       uint32_t size, AllocationType allocation = AllocationType::kYoung);
@@ -464,11 +473,6 @@ class FactoryBase {
       AllocationHint hint = AllocationHint());
   Tagged<HeapObject> NewWithImmortalMap(Tagged<Map> map,
                                         AllocationType allocation);
-
-  Handle<FixedArray> NewFixedArrayWithFiller(DirectHandle<Map> map,
-                                             uint32_t length,
-                                             DirectHandle<HeapObject> filler,
-                                             AllocationType allocation);
 
   Handle<SharedFunctionInfo> NewSharedFunctionInfo(AllocationType allocation);
   Handle<SharedFunctionInfo> NewSharedFunctionInfo(

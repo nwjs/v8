@@ -11,6 +11,7 @@
 #include "include/v8-internal.h"
 #include "src/base/logging.h"
 #include "src/handles/handles-inl.h"
+#include "src/heap/heap-layout-inl.h"
 #include "src/maglev/maglev-compilation-info.h"
 #include "src/maglev/maglev-compilation-unit.h"
 #include "src/maglev/maglev-graph-printer.h"
@@ -132,28 +133,24 @@ class IgnoreListCursor {
 
 // Decides whether a cached property fact provably survives a loop whose
 // writes are summarized by `loop_effects`. StartKey must be called with
-// ascending keys, and ObjectInvariant with ascending objects per key.
+// ascending keys.
 class LoopInvariantPropertyFilter {
  public:
   LoopInvariantPropertyFilter(const LoopEffects* loop_effects,
-                              const ZoneSet<ValueNode*>& objects_written,
                               const KnownNodeAspects* aspects)
       : loop_effects_(loop_effects),
         keys_cleared_(loop_effects->keys_cleared),
-        objects_written_(objects_written),
         aspects_(aspects) {}
 
   bool StartKey(PropertyKey key) {
     key_cleared_ = keys_cleared_.Contains(key);
     check_elements_transition_ = loop_effects_->elements_kind_transitioned &&
                                  key == PropertyKey::Elements();
-    objects_written_.Reset();
     return !key_cleared_;
   }
 
   bool ObjectInvariant(ValueNode* obj) {
     if (key_cleared_) return false;
-    if (objects_written_.Contains(obj)) return false;
     if (check_elements_transition_ && !aspects_->TryGetInfoWithFreshMaps(obj)) {
       return false;
     }
@@ -163,7 +160,6 @@ class LoopInvariantPropertyFilter {
  private:
   const LoopEffects* loop_effects_;
   IgnoreListCursor<PropertyKey> keys_cleared_;
-  IgnoreListCursor<ValueNode*> objects_written_;
   const KnownNodeAspects* aspects_;
   bool key_cleared_ = false;
   bool check_elements_transition_ = false;
@@ -231,7 +227,7 @@ bool NodeInfoTypeIs(const NodeInfo& before, const NodeInfo& after) {
 bool SameValue(ValueNode* before, ValueNode* after) {
   // Nodes from loop headers can contain identities since the KnownNodeAspects
   // constructor used in CloneForLoopHeader does not unwrap them.
-  return before == after || (before && before->UnwrapIdentities() == after);
+  return before == after || (before && before->UnwrapAliases() == after);
 }
 
 }  // namespace
@@ -316,6 +312,11 @@ void KnownNodeAspects::Merge(const KnownNodeAspects& other, Zone* zone) {
 void KnownNodeAspects::MergeForLoop(const KnownNodeAspects& backedge,
                                     Zone* zone, const LoopEffects* loop_effects,
                                     bool loop_has_effects) {
+  // The backedge snapshot drops node infos and expressions. Reading them would
+  // first require remapping their keys in UnwrapIdentitiesAndPhisInKeys and
+  // RemapLoopHeaderPhis.
+  DCHECK(backedge.node_infos_.empty());
+  DCHECK(backedge.available_expressions_.empty());
   if (side_effects_require_invalidation_ &&
       (loop_effects == nullptr || loop_effects->unstable_aspects_cleared ||
        loop_effects->elements_kind_transitioned)) {
@@ -344,8 +345,7 @@ void KnownNodeAspects::MergeForLoop(const KnownNodeAspects& backedge,
       loop_effects != nullptr && !loop_effects->unstable_aspects_cleared;
   auto same_load = [](ValueNode* lhs, ValueNode* rhs) {
     return lhs != nullptr && rhs != nullptr &&
-           lhs->UnwrapIdentities()->IsStructurallyEqualTo(
-               rhs->UnwrapIdentities());
+           lhs->UnwrapAliases()->IsStructurallyEqualTo(rhs->UnwrapAliases());
   };
   auto merge_constant_properties = [&](PropertyKey key, PropertyObjectMap& lhs,
                                        const PropertyObjectMap& rhs) {
@@ -355,26 +355,20 @@ void KnownNodeAspects::MergeForLoop(const KnownNodeAspects& backedge,
                            });
     return !lhs.empty();
   };
-  ZoneSet<ValueNode*> objects_written(zone);
-  if (keep_invariant_loads) {
-    for (ValueNode* obj : loop_effects->objects_written) {
-      objects_written.insert(obj->UnwrapIdentities());
-    }
-  }
   std::optional<LoopInvariantPropertyFilter> filter;
   if (keep_invariant_loads) {
-    filter.emplace(loop_effects, objects_written, this);
+    filter.emplace(loop_effects, this);
   }
   auto entry_invariant = [&](ValueNode* obj) {
     return filter.has_value() && filter->ObjectInvariant(obj);
   };
   auto keep_forward_fact = [&](ValueNode* obj, ValueNode*& l) {
-    if (l) l = l->UnwrapIdentities();
+    if (l) l = l->UnwrapAliases();
     return l != nullptr && entry_invariant(obj);
   };
   auto merge_object_fact = [&](ValueNode* obj, ValueNode*& l, ValueNode* r) {
-    if (l) l = l->UnwrapIdentities();
-    if (r) r = r->UnwrapIdentities();
+    if (l) l = l->UnwrapAliases();
+    if (r) r = r->UnwrapAliases();
     if (!r) return l != nullptr && entry_invariant(obj);
     return l == r || (entry_invariant(obj) && same_load(l, r));
   };
@@ -466,24 +460,21 @@ void KnownNodeAspects::RemapPropertyAndContextNodes(RemapFn&& remap) {
   remap_context_slots(loaded_context_slots_);
 }
 
+KnownNodeAspects::Ptr KnownNodeAspects::CloneForLoopBackedge() const {
+  Ptr snapshot = Clone();
+  snapshot->node_infos_.clear();
+  snapshot->available_expressions_.clear();
+  return snapshot;
+}
+
 void KnownNodeAspects::UnwrapIdentitiesAndPhisInKeys() {
   auto unwrap = [](ValueNode* node) -> ValueNode* {
-    return node == nullptr ? nullptr : node->UnwrapIdentitiesAndPhis();
+    return node == nullptr ? nullptr : node->UnwrapAliases();
   };
 
-  // node_infos_ is keyed by value node.
-  // TODO(victorgomes): MergeForLoop no longer reads backedge node_infos_.
-  // Remove this in a follow-up along with an invariant check (e.g. drop
-  // node_infos_ and available_expressions_ from the saved backedge KNA and
-  // DCHECK it in MergeForLoop).
-  node_infos_.RemapKeys(unwrap, [](NodeInfo& dst, const NodeInfo& src) {
-    // A phi and its single input normalize to the same node; both entries
-    // then describe the same value, so combine their facts.
-    dst.CombineSameValueFrom(src);
-  });
-
-  // Values are left as-is (the merge already unwraps identities on value
-  // comparison, and available_expressions_ is not remapped at all).
+  // The saved backedge KNA only keeps the property and context maps (see
+  // CloneForLoopBackedge), and values are unwrapped on comparison during the
+  // merge.
   RemapPropertyAndContextNodes</*kRemapValues=*/false>(unwrap);
 }
 
@@ -492,7 +483,7 @@ void KnownNodeAspects::RemapLoopHeaderPhis(
   if (replacements.empty()) return;
   auto remap = [&](ValueNode* node) -> ValueNode* {
     if (node == nullptr) return nullptr;
-    ValueNode* unwrapped = node->UnwrapIdentitiesAndPhis();
+    ValueNode* unwrapped = node->UnwrapAliases();
     if (Phi* phi = unwrapped->TryCast<Phi>()) {
       auto it = replacements.find(phi);
       if (it != replacements.end()) return it->second;
@@ -502,6 +493,55 @@ void KnownNodeAspects::RemapLoopHeaderPhis(
   // MergeForLoop only reads the property and context maps from the saved
   // backedge KNA (not node_infos_ or available_expressions_).
   RemapPropertyAndContextNodes</*kRemapValues=*/true>(remap);
+}
+
+void KnownNodeAspects::RemoveBackedgeNodesIf(
+    base::FunctionRef<bool(ValueNode*)> should_remove_node) {
+  DCHECK(node_infos_.empty());
+  DCHECK(available_expressions_.empty());
+  auto should_remove_slow = [&](ValueNode* node) {
+    while (node != nullptr) {
+      if (should_remove_node(node)) return true;
+      if (node->is_conversion() || node->IsAlias()) {
+        node = node->input_node(0);
+      } else {
+        return false;
+      }
+    }
+    return false;
+  };
+  auto should_remove = [&](ValueNode* node) {
+    if (node == nullptr) return false;
+    if (V8_UNLIKELY(node->is_conversion() || node->IsAlias())) {
+      return should_remove_slow(node);
+    }
+    return should_remove_node(node);
+  };
+
+  auto erase_loaded_properties = [&](LoadedPropertyMap& map) {
+    map.EraseIf([&](PropertyKey, PropertyObjectMap& objects) {
+      objects.EraseIf([&](ValueNode* obj, ValueNode* val) {
+        return should_remove(obj) || should_remove(val);
+      });
+      return objects.empty();
+    });
+  };
+  erase_loaded_properties(loaded_properties_);
+  erase_loaded_properties(loaded_constant_properties_);
+
+  loaded_tagged_keyed_properties_.EraseIf(
+      [&](const std::pair<ValueNode*, ValueNode*>& key, ValueNode* val) {
+        return should_remove(key.first) || should_remove(key.second) ||
+               should_remove(val);
+      });
+
+  auto erase_context_slots = [&](LoadedContextSlots& map) {
+    map.EraseIf([&](const LoadedContextSlotsKey& key, ValueNode* val) {
+      return should_remove(std::get<0>(key)) || should_remove(val);
+    });
+  };
+  erase_context_slots(loaded_context_constants_);
+  erase_context_slots(loaded_context_slots_);
 }
 
 void KnownNodeAspects::UpdateMayHaveAliasingContexts(
@@ -695,8 +735,7 @@ KnownNodeAspects::KnownNodeAspects(const KnownNodeAspects& other,
       may_have_aliasing_contexts_(
           KnownNodeAspects::ContextSlotLoadsAlias::kNever),
       effect_epoch_(other.effect_epoch_),
-      node_infos_(&pool_->node_infos_pool),
-      virtual_objects_(other.virtual_objects_) {
+      node_infos_(&pool_->node_infos_pool) {
   if (!other.side_effects_require_invalidation_) {
     node_infos_ = other.node_infos_;
 #ifdef DEBUG
@@ -719,13 +758,11 @@ KnownNodeAspects::KnownNodeAspects(const KnownNodeAspects& other,
   if (optimistic_initial_state && !loop_effects->unstable_aspects_cleared) {
     // IMPORTANT: Whatever we clone here needs to be checked for consistency
     // in when we try to terminate the loop in `IsCompatibleWithLoopHeader`.
-    if (loop_effects->objects_written.empty() &&
-        loop_effects->keys_cleared.empty() &&
+    if (loop_effects->keys_cleared.empty() &&
         !loop_effects->elements_kind_transitioned) {
       loaded_properties_ = other.loaded_properties_;
     } else {
-      LoopInvariantPropertyFilter filter(loop_effects,
-                                         loop_effects->objects_written, this);
+      LoopInvariantPropertyFilter filter(loop_effects, this);
       loaded_properties_ = other.loaded_properties_;
       loaded_properties_.EraseIf(
           [&](const PropertyKey& key, PropertyObjectMap& props_for_key) {
@@ -743,7 +780,7 @@ KnownNodeAspects::KnownNodeAspects(const KnownNodeAspects& other,
           loop_effects->context_slot_written);
       for (auto loaded : other.loaded_context_slots_) {
         if (!loaded.second) continue;
-        loaded.second = loaded.second->UnwrapIdentities();
+        loaded.second = loaded.second->UnwrapAliases();
         if (!slot_written.Contains(loaded.first)) {
           loaded_context_slots_.emplace(loaded);
         }
@@ -774,7 +811,6 @@ KnownNodeAspects::KnownNodeAspects(const KnownNodeAspects& other,
 // LINT.IfChange(IsCompatibleWithLoopHeader)
 bool KnownNodeAspects::IsCompatibleWithLoopHeader(
     const KnownNodeAspects& loop_header) const {
-
   // Analysis state can change with loads.
   if (!loop_header.loaded_context_slots_.empty() &&
       loop_header.may_have_aliasing_contexts() !=
@@ -901,7 +937,7 @@ KnownNodeAspects::ClearAliasedContextSlotsFor(Graph* graph, ValueNode* context,
 bool KnownNodeAspects::SetContextCachedValue(ValueNode* context, int offset,
                                              ValueNode* value,
                                              MaybeAssignedFlag assigned) {
-  value = value->UnwrapIdentities();
+  value = value->UnwrapAliases();
   if (assigned == kNotAssigned) {
     if (auto* root_const = value->TryCast<RootConstant>()) {
 #ifdef V8_ENABLE_TDZ_HOLE
@@ -969,6 +1005,24 @@ V8_EXPORT_PRIVATE bool IsStringRootIndex(RootIndex index) {
   ReadOnlyRoots roots = GetReadOnlyRoots();
   Tagged<Object> obj = roots.object_at(index);
   return IsInternalizedString(obj);
+}
+
+V8_EXPORT_PRIVATE bool CouldHaveBeenNonInternalizedStringConstant(
+    ValueNode* node) {
+  auto constant = node->TryCast<HeapConstant>();
+  if (!constant || !constant->ref().IsString()) {
+    // RootConstants that are strings are always internalized strings in
+    // ReadOnlySpace.
+    return false;
+  }
+  if (!constant->ref().IsInternalizedString()) return true;
+  // `String` is `NEVER_SERIALIZED` in `JSHeapBroker`, so a string
+  // `HeapConstant` observed as non-internalized earlier can spontaneously
+  // transition to internalized in-place on another thread.
+  if (!v8_flags.concurrent_recompilation) {
+    return false;
+  }
+  return !HeapLayout::InReadOnlySpace(*constant->ref().object());
 }
 #endif
 
@@ -1060,11 +1114,42 @@ void KnownNodeAspects::Print(std::ostream& os) const {
          << " (epoch: " << expr.effect_epoch << ")\n";
     }
   }
+}
 
-  if (!virtual_objects_.is_empty()) {
-    os << kBold << "Virtual Objects:" << kReset << "\n";
-    virtual_objects_.Print(os, "  ");
+NodeBase* KnownNodeAspects::FindCandidateExpression(
+    uint32_t hash, Opcode op, bool needs_epoch_check,
+    base::Vector<ValueNode* const> inputs) {
+  auto it = std::as_const(available_expressions_).find(hash);
+  if (it == available_expressions_.end()) return nullptr;
+
+  NodeBase* candidate = it->second.node;
+  if (candidate->Is<Identity>()) {
+    // This expression was removed from the graph. Do not reuse it.
+    available_expressions_.erase(hash);
+    return nullptr;
   }
+
+  const bool sanity_check =
+      candidate->opcode() == op &&
+      static_cast<size_t>(candidate->input_count()) == inputs.size();
+  DCHECK_IMPLIES(sanity_check,
+                 (StaticPropertiesForOpcode(op) & candidate->properties()) ==
+                     candidate->properties());
+  const bool epoch_check =
+      !needs_epoch_check || effect_epoch_ <= it->second.effect_epoch;
+  if (!epoch_check) {
+    available_expressions_.erase(hash);
+    return nullptr;
+  }
+  if (!sanity_check) return nullptr;
+
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    if (inputs[i]->UnwrapAliases() !=
+        candidate->input(static_cast<int>(i)).node()->UnwrapAliases()) {
+      return nullptr;
+    }
+  }
+  return candidate;
 }
 
 std::ostream& operator<<(std::ostream& os, const KnownNodeAspects& aspects) {

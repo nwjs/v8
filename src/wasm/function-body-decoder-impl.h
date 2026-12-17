@@ -277,6 +277,7 @@ std::pair<HeapType, uint32_t> read_heap_type(Decoder* decoder,
       case kNoneCode:
       case kNoExternCode:
       case kExternRefCode:
+        if (is_shared) detected->add_shared();
         return {HeapType::from_code(code, is_shared), length};
       case kNoExnCode:
       case kExnRefCode:
@@ -346,6 +347,7 @@ std::pair<HeapType, uint32_t> read_heap_type(Decoder* decoder,
               HeapType::from_code(code, is_shared).name().c_str());
           return {kWasmBottom, 0};
         }
+        detected->add_shared();
         return {HeapType::from_code(code, is_shared), length};
       }
       case kExactCode: {
@@ -467,6 +469,7 @@ std::pair<ValueType, uint32_t> read_value_type(Decoder* decoder,
             HeapType::from_code(code, SharedFlag{false}).name().c_str());
         return {kWasmBottom, 0};
       }
+      detected->add_shared();
       return {ValueType::RefNull(HeapType::from_code(code, SharedFlag{false})),
               1};
     }
@@ -1132,15 +1135,24 @@ struct MemoryAccessImmediate {
                                   uint32_t max_alignment,
                                   bool acquire_release_enabled, Kind kind,
                                   ValidationTag = {}) {
-    // Check for the fast path (two single-byte LEBs, mem index 0).
-    const bool two_bytes = !ValidationTag::validate || decoder->end() - pc >= 2;
-    const bool use_fast_path = two_bytes && !(pc[0] & 0xd0) && !(pc[1] & 0x80);
-    if (V8_LIKELY(use_fast_path)) {
+    // Fast path for single-byte alignment (mem index 0, kSeqCst) and a 1- or
+    // 2-byte offset (< 16 KiB). Keep the && terms directly inside V8_LIKELY so
+    // __builtin_expect weights every short-circuit branch.
+    if (V8_LIKELY((!ValidationTag::validate || decoder->end() - pc >= 2) &&
+                  !(pc[0] & 0xd0) && !(pc[1] & 0x80))) {
       alignment = pc[0];
       mem_index = 0;
       memory_order = AtomicMemoryOrder::kSeqCst;
       offset = pc[1];
       length = 2;
+    } else if (V8_LIKELY(
+                   (!ValidationTag::validate || decoder->end() - pc >= 3) &&
+                   !(pc[0] & 0xd0) && !(pc[2] & 0x80))) {
+      alignment = pc[0];
+      mem_index = 0;
+      memory_order = AtomicMemoryOrder::kSeqCst;
+      offset = (pc[1] & 0x7f) | (static_cast<uint32_t>(pc[2]) << 7);
+      length = 3;
     } else {
       ConstructSlow<ValidationTag>(decoder, pc, max_alignment,
                                    acquire_release_enabled, kind);
@@ -2423,7 +2435,7 @@ class WasmDecoder : public Decoder {
     }
     V8_ASSUME(imm.index < num_functions);
     if (decoding_mode == kFunctionBody &&
-        !VALIDATE(module_->functions[imm.index].declared)) {
+        !VALIDATE(module_->functions[imm.index].declared_for_ref)) {
       DecodeError(pc, "undeclared reference to function #%u", imm.index);
       return false;
     }
@@ -2844,7 +2856,7 @@ class WasmDecoder : public Decoder {
       case kAtomicPrefix: {
         uint32_t length;
         std::tie(opcode, length) =
-            decoder->read_prefixed_opcode<ValidationTag>(pc, "atomic_index");
+            decoder->read_prefixed_opcode<ValidationTag>(pc);
         switch (opcode) {
           FOREACH_ATOMIC_OPCODE(DECLARE_OPCODE_CASE) {
             WasmOpcode full_opcode =
@@ -2862,7 +2874,7 @@ class WasmDecoder : public Decoder {
           case kExprAtomicFence: {
             MemoryOrderImmediate memory_order(decoder, pc + length, validate);
             (ios.MemoryOrder(memory_order), ...);
-            return length + memory_order.length;
+            return length + MemoryOrderImmediate::length;
           }
           case kExprPublish:
           case kExprPause:
@@ -2882,10 +2894,10 @@ class WasmDecoder : public Decoder {
           case kExprStructAtomicCompareExchange: {
             MemoryOrderImmediate memory_order(decoder, pc + length, validate);
             (ios.MemoryOrder(memory_order), ...);
-            FieldImmediate field(decoder, pc + length + memory_order.length,
-                                 validate);
+            FieldImmediate field(
+                decoder, pc + length + MemoryOrderImmediate::length, validate);
             (ios.Field(field), ...);
-            return length + memory_order.length + field.length;
+            return length + MemoryOrderImmediate::length + field.length;
           }
           case kExprStructWait: {
             FieldImmediate field(decoder, pc + length, validate);
@@ -2911,9 +2923,9 @@ class WasmDecoder : public Decoder {
             MemoryOrderImmediate memory_order(decoder, pc + length, validate);
             (ios.MemoryOrder(memory_order), ...);
             ArrayIndexImmediate array(
-                decoder, pc + length + memory_order.length, validate);
+                decoder, pc + length + MemoryOrderImmediate::length, validate);
             (ios.TypeIndex(array), ...);
-            return length + memory_order.length + array.length;
+            return length + MemoryOrderImmediate::length + array.length;
           }
           default:
             // This path is only possible if we are validating.
@@ -2925,7 +2937,7 @@ class WasmDecoder : public Decoder {
       case kGCPrefix: {
         uint32_t length;
         std::tie(opcode, length) =
-            decoder->read_prefixed_opcode<ValidationTag>(pc, "gc_index");
+            decoder->read_prefixed_opcode<ValidationTag>(pc);
         switch (opcode) {
           case kExprStructNew:
           case kExprStructNewDefault:
@@ -5117,8 +5129,7 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
 
   DECODE(Numeric) {
     auto [full_opcode, opcode_length] =
-        this->template read_prefixed_opcode<ValidationTag>(this->pc_,
-                                                           "numeric index");
+        this->template read_prefixed_opcode<ValidationTag>(this->pc_);
     trace_msg->AppendOpcode(full_opcode);
     return DecodeNumericOpcode(full_opcode, opcode_length);
   }
@@ -5134,7 +5145,7 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
     }
     auto [full_opcode, opcode_length] =
         this->template read_prefixed_opcode<ValidationTag>(this->pc_);
-    if (!VALIDATE(this->ok())) return 0;
+    if (!VALIDATE(full_opcode != 0)) return 0;
     trace_msg->AppendOpcode(full_opcode);
     if (WasmOpcodes::IsFP16SimdOpcode(full_opcode)) {
       this->detected_->add_fp16();
@@ -5146,16 +5157,14 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
 
   DECODE(Atomic) {
     auto [full_opcode, opcode_length] =
-        this->template read_prefixed_opcode<ValidationTag>(this->pc_,
-                                                           "atomic index");
+        this->template read_prefixed_opcode<ValidationTag>(this->pc_);
     trace_msg->AppendOpcode(full_opcode);
     return DecodeAtomicOpcode(full_opcode, opcode_length);
   }
 
   DECODE(GC) {
     auto [full_opcode, opcode_length] =
-        this->template read_prefixed_opcode<ValidationTag>(this->pc_,
-                                                           "gc index");
+        this->template read_prefixed_opcode<ValidationTag>(this->pc_);
     trace_msg->AppendOpcode(full_opcode);
     // If we are validating we could have read an illegal opcode. Handle that
     // separately.
@@ -6817,9 +6826,10 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
       DCHECK(opcode == kExprBrOnCastFail || opcode == kExprBrOnCastDescEqFail);
       // The branch type is set based on the source type immediate (independent
       // of the actual stack value). If the target type is nullable, the branch
-      // type is non-nullable.
+      // type is non-nullable. Do not call Forward(obj, stack_value(1)) here:
+      // Forward may emit a narrowing type annotation (e.g. non-null when
+      // flags.res_is_null), which is only valid on the failing branch.
       Push(flags.res_is_null ? src_type.AsNonNull() : src_type);
-      CALL_INTERFACE_IF_OK_AND_REACHABLE(Forward, obj, stack_value(1));
 
       if (!VALIDATE(
               (TypeCheckBranch<PushBranchValues::kYes, RewriteStackTypes::kYes>(
@@ -6850,6 +6860,7 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
                        TypeCheckAlwaysSucceeds(obj, target_type.heap_type()))) {
           // The branch can still be taken on null.
           if (obj.type.is_nullable() && !null_succeeds) {
+            CALL_INTERFACE(Forward, obj, stack_value(1));
             CALL_INTERFACE(BrOnNull, obj, branch_depth.depth, true,
                            &result_on_fallthrough);
             c->br_merge()->reached = true;
@@ -7275,7 +7286,7 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
           }
         }
         CALL_INTERFACE_IF_OK_AND_REACHABLE(AtomicFence, memory_order);
-        return opcode_length + memory_order.length;
+        return opcode_length + MemoryOrderImmediate::length;
       }
       case kExprPause:
         CHECK_PROTOTYPE_OPCODE(shared);
@@ -7290,9 +7301,11 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
                                           validate);
         if (!VALIDATE(this->ok())) return 0;
         FieldImmediate field(
-            this, this->pc_ + opcode_length + memory_order.length, validate);
-        if (!this->Validate(this->pc_ + opcode_length + memory_order.length,
-                            field)) {
+            this, this->pc_ + opcode_length + MemoryOrderImmediate::length,
+            validate);
+        if (!this->Validate(
+                this->pc_ + opcode_length + MemoryOrderImmediate::length,
+                field)) {
           return 0;
         }
         ValueType field_type =
@@ -7317,7 +7330,7 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
           CALL_INTERFACE_IF_OK_AND_REACHABLE(StructGet, struct_obj, field,
                                              is_signed, value);
         }
-        return opcode_length + memory_order.length + field.length;
+        return opcode_length + MemoryOrderImmediate::length + field.length;
       }
       case kExprStructAtomicGet: {
         CHECK_PROTOTYPE_OPCODE(shared);
@@ -7326,9 +7339,11 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
                                           validate);
         if (!VALIDATE(this->ok())) return 0;
         FieldImmediate field(
-            this, this->pc_ + opcode_length + memory_order.length, validate);
-        if (!this->Validate(this->pc_ + opcode_length + memory_order.length,
-                            field)) {
+            this, this->pc_ + opcode_length + MemoryOrderImmediate::length,
+            validate);
+        if (!this->Validate(
+                this->pc_ + opcode_length + MemoryOrderImmediate::length,
+                field)) {
           return 0;
         }
         ValueType field_type =
@@ -7357,7 +7372,7 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
           CALL_INTERFACE_IF_OK_AND_REACHABLE(StructGet, struct_obj, field, true,
                                              value);
         }
-        return opcode_length + memory_order.length + field.length;
+        return opcode_length + MemoryOrderImmediate::length + field.length;
       }
       case kExprStructAtomicSet: {
         CHECK_PROTOTYPE_OPCODE(shared);
@@ -7366,9 +7381,11 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
                                           validate);
         if (!VALIDATE(this->ok())) return 0;
         FieldImmediate field(
-            this, this->pc_ + opcode_length + memory_order.length, validate);
-        if (!this->Validate(this->pc_ + opcode_length + memory_order.length,
-                            field)) {
+            this, this->pc_ + opcode_length + MemoryOrderImmediate::length,
+            validate);
+        if (!this->Validate(
+                this->pc_ + opcode_length + MemoryOrderImmediate::length,
+                field)) {
           return 0;
         }
         const StructType* struct_type = field.struct_imm.struct_type;
@@ -7401,7 +7418,7 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
           CALL_INTERFACE_IF_OK_AND_REACHABLE(StructSet, struct_obj, field,
                                              field_value);
         }
-        return opcode_length + field.length + memory_order.length;
+        return opcode_length + field.length + MemoryOrderImmediate::length;
       }
       case kExprStructAtomicAdd:
       case kExprStructAtomicSub:
@@ -7415,9 +7432,11 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
                                           validate);
         if (!VALIDATE(this->ok())) return 0;
         FieldImmediate field(
-            this, this->pc_ + opcode_length + memory_order.length, validate);
-        if (!this->Validate(this->pc_ + opcode_length + memory_order.length,
-                            field)) {
+            this, this->pc_ + opcode_length + MemoryOrderImmediate::length,
+            validate);
+        if (!this->Validate(
+                this->pc_ + opcode_length + MemoryOrderImmediate::length,
+                field)) {
           return 0;
         }
         const StructType* struct_type = field.struct_imm.struct_type;
@@ -7446,7 +7465,7 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
         CALL_INTERFACE_IF_OK_AND_REACHABLE(StructAtomicRMW, opcode, struct_obj,
                                            field, field_value,
                                            memory_order.order, result);
-        return opcode_length + field.length + memory_order.length;
+        return opcode_length + field.length + MemoryOrderImmediate::length;
       }
       case kExprStructAtomicCompareExchange: {
         CHECK_PROTOTYPE_OPCODE(shared);
@@ -7455,9 +7474,11 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
                                           validate);
         if (!VALIDATE(this->ok())) return 0;
         FieldImmediate field(
-            this, this->pc_ + opcode_length + memory_order.length, validate);
-        if (!this->Validate(this->pc_ + opcode_length + memory_order.length,
-                            field)) {
+            this, this->pc_ + opcode_length + MemoryOrderImmediate::length,
+            validate);
+        if (!this->Validate(
+                this->pc_ + opcode_length + MemoryOrderImmediate::length,
+                field)) {
           return 0;
         }
         const StructType* struct_type = field.struct_imm.struct_type;
@@ -7485,7 +7506,7 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
         CALL_INTERFACE_IF_OK_AND_REACHABLE(
             StructAtomicCompareExchange, opcode, struct_obj, field,
             expected_value, new_value, memory_order.order, result);
-        return opcode_length + field.length + memory_order.length;
+        return opcode_length + field.length + MemoryOrderImmediate::length;
       }
       case kExprStructWait: {
         CHECK_PROTOTYPE_OPCODE(shared);
@@ -7595,9 +7616,11 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
                                           validate);
         if (!VALIDATE(this->ok())) return 0;
         ArrayIndexImmediate imm(
-            this, this->pc_ + memory_order.length + opcode_length, validate);
-        if (!this->Validate(this->pc_ + memory_order.length + opcode_length,
-                            imm)) {
+            this, this->pc_ + MemoryOrderImmediate::length + opcode_length,
+            validate);
+        if (!this->Validate(
+                this->pc_ + MemoryOrderImmediate::length + opcode_length,
+                imm)) {
           return 0;
         }
         ValueType element_type = imm.array_type->element_type();
@@ -7622,7 +7645,7 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
           CALL_INTERFACE_IF_OK_AND_REACHABLE(ArrayGet, array_obj, imm, index,
                                              true, value);
         }
-        return opcode_length + memory_order.length + imm.length;
+        return opcode_length + MemoryOrderImmediate::length + imm.length;
       }
       case kExprArrayAtomicGetS:
       case kExprArrayAtomicGetU: {
@@ -7632,9 +7655,11 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
                                           validate);
         if (!VALIDATE(this->ok())) return 0;
         ArrayIndexImmediate imm(
-            this, this->pc_ + memory_order.length + opcode_length, validate);
-        if (!this->Validate(this->pc_ + memory_order.length + opcode_length,
-                            imm)) {
+            this, this->pc_ + MemoryOrderImmediate::length + opcode_length,
+            validate);
+        if (!this->Validate(
+                this->pc_ + MemoryOrderImmediate::length + opcode_length,
+                imm)) {
           return 0;
         }
         ValueType element_type = imm.array_type->element_type();
@@ -7657,7 +7682,7 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
           CALL_INTERFACE_IF_OK_AND_REACHABLE(ArrayGet, array_obj, imm, index,
                                              is_signed, value);
         }
-        return opcode_length + memory_order.length + imm.length;
+        return opcode_length + MemoryOrderImmediate::length + imm.length;
       }
       case kExprArrayAtomicSet: {
         CHECK_PROTOTYPE_OPCODE(shared);
@@ -7666,9 +7691,11 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
                                           validate);
         if (!VALIDATE(this->ok())) return 0;
         ArrayIndexImmediate imm(
-            this, this->pc_ + opcode_length + memory_order.length, validate);
-        if (!this->Validate(this->pc_ + opcode_length + memory_order.length,
-                            imm)) {
+            this, this->pc_ + opcode_length + MemoryOrderImmediate::length,
+            validate);
+        if (!this->Validate(
+                this->pc_ + opcode_length + MemoryOrderImmediate::length,
+                imm)) {
           return 0;
         }
         if (!VALIDATE(imm.array_type->mutability())) {
@@ -7698,7 +7725,7 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
           CALL_INTERFACE_IF_OK_AND_REACHABLE(ArraySet, array_obj, imm, index,
                                              value);
         }
-        return opcode_length + memory_order.length + imm.length;
+        return opcode_length + MemoryOrderImmediate::length + imm.length;
       }
       case kExprArrayAtomicAdd:
       case kExprArrayAtomicSub:
@@ -7712,9 +7739,11 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
                                           validate);
         if (!VALIDATE(this->ok())) return 0;
         ArrayIndexImmediate imm(
-            this, this->pc_ + opcode_length + memory_order.length, validate);
-        if (!this->Validate(this->pc_ + opcode_length + memory_order.length,
-                            imm)) {
+            this, this->pc_ + opcode_length + MemoryOrderImmediate::length,
+            validate);
+        if (!this->Validate(
+                this->pc_ + opcode_length + MemoryOrderImmediate::length,
+                imm)) {
           return 0;
         }
         if (!VALIDATE(imm.array_type->mutability())) {
@@ -7738,7 +7767,7 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
         CALL_INTERFACE_IF_OK_AND_REACHABLE(ArrayAtomicRMW, opcode, array_obj,
                                            imm, index, value,
                                            memory_order.order, result);
-        return opcode_length + memory_order.length + imm.length;
+        return opcode_length + MemoryOrderImmediate::length + imm.length;
       }
       case kExprArrayAtomicCompareExchange: {
         CHECK_PROTOTYPE_OPCODE(shared);
@@ -7747,9 +7776,11 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
                                           validate);
         if (!VALIDATE(this->ok())) return 0;
         ArrayIndexImmediate imm(
-            this, this->pc_ + opcode_length + memory_order.length, validate);
-        if (!this->Validate(this->pc_ + opcode_length + memory_order.length,
-                            imm)) {
+            this, this->pc_ + opcode_length + MemoryOrderImmediate::length,
+            validate);
+        if (!this->Validate(
+                this->pc_ + opcode_length + MemoryOrderImmediate::length,
+                imm)) {
           return 0;
         }
         if (!VALIDATE(imm.array_type->mutability())) {
@@ -7773,7 +7804,7 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
         CALL_INTERFACE_IF_OK_AND_REACHABLE(
             ArrayAtomicCompareExchange, opcode, array_obj, imm, index,
             expected_value, new_value, memory_order.order, result);
-        return opcode_length + memory_order.length + imm.length;
+        return opcode_length + MemoryOrderImmediate::length + imm.length;
       }
 
       default:

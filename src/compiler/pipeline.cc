@@ -12,6 +12,7 @@
 #include <sstream>
 
 #include "src/base/macros.h"
+#include "src/base/string-format.h"
 #include "src/base/synchronization-point-support.h"
 #include "src/base/unique-array.h"
 #include "src/builtins/builtins.h"
@@ -107,7 +108,6 @@
 #include "src/objects/code-kind.h"
 #include "src/objects/shared-function-info.h"
 #include "src/objects/string-inl.h"
-#include "src/tracing/trace-event.h"
 #include "src/utils/ostreams.h"
 #include "src/utils/utils.h"
 
@@ -378,8 +378,8 @@ void TraceScheduleAndVerify(OptimizedCompilationInfo* info,
   RCS_SCOPE(data->runtime_call_stats(),
             RuntimeCallCounterId::kOptimizeTraceScheduleAndVerify,
             RuntimeCallStats::kThreadSpecific);
-  TRACE_EVENT(TurbofanPipelineStatistics::kTraceCategory,
-              "V8.TraceScheduleAndVerify");
+  TurbofanPipelineStatistics::TraceScheduleAndVerifyScope trace_scope(
+      data->pipeline_statistics());
 
   TraceSchedule(info, data, schedule, phase_name);
 
@@ -409,8 +409,7 @@ TurbofanPipelineStatistics* CreatePipelineStatistics(
     Isolate* isolate, ZoneStats* zone_stats) {
   TurbofanPipelineStatistics* pipeline_statistics = nullptr;
 
-  bool tracing_enabled =
-      TRACE_EVENT_CATEGORY_ENABLED(TRACE_DISABLED_BY_DEFAULT("v8.turbofan"));
+  bool tracing_enabled = TurbofanPipelineStatistics::IsJsTracingEnabled();
   if (tracing_enabled || v8_flags.turbo_stats || v8_flags.turbo_stats_nvp) {
     pipeline_statistics = new TurbofanPipelineStatistics(
         info, isolate->GetTurboStatistics(), zone_stats);
@@ -434,8 +433,7 @@ TurbofanPipelineStatistics* CreatePipelineStatistics(
     OptimizedCompilationInfo* info, ZoneStats* zone_stats) {
   TurbofanPipelineStatistics* pipeline_statistics = nullptr;
 
-  bool tracing_enabled = TRACE_EVENT_CATEGORY_ENABLED(
-      TRACE_DISABLED_BY_DEFAULT("v8.wasm.turbofan"));
+  bool tracing_enabled = TurbofanPipelineStatistics::IsWasmTracingEnabled();
   if (tracing_enabled || v8_flags.turbo_stats_wasm) {
     pipeline_statistics = new TurbofanPipelineStatistics(
         info, wasm::GetWasmEngine()->GetOrCreateTurboStatistics(), zone_stats);
@@ -445,7 +443,8 @@ TurbofanPipelineStatistics* CreatePipelineStatistics(
   if (info->trace_turbo_json()) {
     TurboJsonFile json_of(info, std::ios_base::trunc);
     std::unique_ptr<char[]> function_name = info->GetDebugName();
-    json_of << "{\"function\":\"" << function_name.get() << "\", \"source\":\"";
+    json_of << "{\"function\":\"" << base::JSONEscaped(function_name.get())
+            << "\", \"source\":\"";
     std::ostringstream disassembly;
     std::vector<uint32_t> source_positions;
     base::Vector<const uint8_t> function_bytes{compilation_data.func_body.start,
@@ -458,9 +457,7 @@ TurbofanPipelineStatistics* CreatePipelineStatistics(
     wasm::DisassembleFunction(
         wasm_module, compilation_data.func_index, function_bytes, module_bytes,
         compilation_data.func_body.offset, disassembly, &source_positions);
-    for (const auto& c : disassembly.str()) {
-      json_of << AsEscapedUC16ForJSON(c);
-    }
+    json_of << base::JSONEscaped(disassembly);
     json_of << "\",\n\"sourceLineToBytecodePosition\" : [";
     bool insert_comma = false;
     for (auto val : source_positions) {
@@ -583,10 +580,7 @@ void TraceSchedule(OptimizedCompilationInfo* info, TFPipelineData* data,
             << ",\"data\":\"";
     std::stringstream schedule_stream;
     schedule_stream << *schedule;
-    std::string schedule_string(schedule_stream.str());
-    for (const auto& c : schedule_string) {
-      json_of << AsEscapedUC16ForJSON(c);
-    }
+    json_of << base::JSONEscaped(schedule_stream.str());
     json_of << "\"},\n";
   }
 
@@ -759,7 +753,20 @@ PipelineCompilationJob::Status PipelineCompilationJob::PrepareJobImpl(
   state_->linkage = compilation_info()->zone()->New<Linkage>(
       Linkage::ComputeIncoming(compilation_info()->zone(), compilation_info()));
 
-  if (compilation_info()->is_osr()) state_->data.InitializeOsrHelper();
+  if (compilation_info()->is_osr()) {
+    state_->data.InitializeOsrHelper();
+    // The OSR frame subsumes the unoptimized frame, so if the latter is already
+    // too large, the frame size bailout after register allocation is
+    // inevitable. Bail out early, since Linkage::GetOsrValueLocation can only
+    // encode stack slots below LinkageLocation::MAX_STACK_SLOT.
+    static_assert(Frame::kMaxOptimizedJSFrameSlots +
+                      StandardFrameConstants::kFixedSlotCount <
+                  LinkageLocation::MAX_STACK_SLOT);
+    if (state_->data.osr_helper()->UnoptimizedFrameSlots() >
+        static_cast<size_t>(Frame::kMaxOptimizedJSFrameSlots)) {
+      return AbortOptimization(BailoutReason::kFunctionTooBig);
+    }
+  }
 
   // InitializeHeapBroker() and CreateGraph() may already use
   // IsPendingAllocation.
@@ -913,7 +920,7 @@ struct GraphBuilderPhase {
     JSHeapBroker* broker = data->broker();
     UnparkedScopeIfNeeded scope(broker);
     SharedFunctionInfoRef sfi_ref =
-        MakeRef(broker, data->info()->closure()->shared());
+        MakeRef(broker, data->info()->shared_info());
     FeedbackCellRef feedback_cell_ref =
         MakeRef(broker, data->info()->closure()->raw_feedback_cell());
     BytecodeArrayRef bytecode = MakeRef(broker, data->info()->bytecode_array());
@@ -1026,6 +1033,11 @@ struct JSWasmInliningPhase {
   void Run(TFPipelineData* data, Zone* temp_zone) {
     DCHECK(data->has_js_wasm_calls());
     DCHECK_NOT_NULL(data->wasm_native_module_for_inlining());
+
+    // Unpark the LocalHeap because JSInliner::ReduceJSWasmCall dereferences
+    // `internal_function` and creates a canonical persistent handle for its
+    // `implicit_arg`.
+    UnparkedScopeIfNeeded scope(data->broker());
 
     OptimizedCompilationInfo* info = data->info();
     GraphReducer graph_reducer(temp_zone, data->graph(), &info->tick_counter(),
@@ -1648,7 +1660,8 @@ void TraceWrapperCompilation(const char* compiler,
 
   if (info->trace_turbo_json()) {
     TurboJsonFile json_of(info, std::ios_base::trunc);
-    json_of << "{\"function\":\"" << info->GetDebugName().get()
+    json_of << "{\"function\":\""
+            << base::JSONEscaped(info->GetDebugName().get())
             << "\", \"source\":\"\",\n\"phases\":[";
   }
 }
@@ -1665,7 +1678,8 @@ void TraceWrapperCompilation(OptimizedCompilationInfo* info,
 
   if (info->trace_turbo_json()) {
     TurboJsonFile json_of(info, std::ios_base::trunc);
-    json_of << "{\"function\":\"" << info->GetDebugName().get()
+    json_of << "{\"function\":\""
+            << base::JSONEscaped(info->GetDebugName().get())
             << "\", \"source\":\"\",\n\"phases\":[";
   }
 }
@@ -2567,7 +2581,8 @@ Pipeline::NewBytecodeHandlerCompilationJob(
   auto get_call_descriptor = [](Zone* zone) {
     InterpreterDispatchDescriptor descriptor;
     return Linkage::GetStubCallDescriptor(
-        zone, descriptor, descriptor.GetStackParameterCount(),
+        zone, descriptor,
+        InterpreterDispatchDescriptor::GetStackParameterCount(),
         CallDescriptor::kNoFlags, Operator::kNoProperties);
   };
   return std::make_unique<CodeAssemblerTurboshaftCompilationJob>(
@@ -2588,7 +2603,8 @@ Pipeline::NewBytecodeHandlerCompilationJobTSA(
   auto get_call_descriptor = [](Zone* zone) {
     InterpreterDispatchDescriptor descriptor;
     return Linkage::GetStubCallDescriptor(
-        zone, descriptor, descriptor.GetStackParameterCount(),
+        zone, descriptor,
+        InterpreterDispatchDescriptor::GetStackParameterCount(),
         CallDescriptor::kNoFlags, Operator::kNoProperties);
   };
   return std::make_unique<TurboshaftAssemblerBuiltinCompilationJob>(
@@ -2732,9 +2748,7 @@ void TraceFinishWrapperCompilation(OptimizedCompilationInfo& info,
         nullptr, disassembler_stream, result.code_desc.buffer,
         result.code_desc.buffer + result.code_desc.safepoint_table_offset,
         CodeReference(&result.code_desc));
-    for (auto const c : disassembler_stream.str()) {
-      json_of << AsEscapedUC16ForJSON(c);
-    }
+    json_of << base::JSONEscaped(disassembler_stream.str());
 #endif  // ENABLE_DISASSEMBLER
     json_of << "\"}\n]";
     json_of << "\n}";
@@ -2958,10 +2972,10 @@ wasm::WasmCompilationResult Pipeline::GenerateWasmCode(
   wasm::WasmFunctionCoverageData* function_coverage_data = nullptr;
   if (V8_UNLIKELY(v8_flags.wasm_code_coverage)) {
     DCHECK_NOT_NULL(env->module_coverage_data);
-    int declared_function_index =
-        wasm::declared_function_index(env->module, compilation_data.func_index);
+    int defined_function_index =
+        wasm::defined_function_index(env->module, compilation_data.func_index);
     function_coverage_data = env->module_coverage_data->GetFunctionCoverageData(
-        declared_function_index);
+        defined_function_index);
     if (!function_coverage_data) {
       // There can be a race here, if another thread finds that
       // GetFunctionCoverageData() returns nullptr, but in that case we would
@@ -2972,7 +2986,7 @@ wasm::WasmCompilationResult Pipeline::GenerateWasmCode(
           &graph_zone, {compilation_data.func_body.start, func_body_size});
       basic_block_calculator.ComputeBasicBlocks();
       function_coverage_data = env->module_coverage_data->InstallCoverageData(
-          declared_function_index, basic_block_calculator.GetCodeRanges());
+          defined_function_index, basic_block_calculator.GetCodeRanges());
     }
   }
 
@@ -3130,9 +3144,7 @@ wasm::WasmCompilationResult Pipeline::GenerateWasmCode(
         nullptr, disassembler_stream, result.code_desc.buffer,
         result.code_desc.buffer + result.code_desc.safepoint_table_offset,
         CodeReference(&result.code_desc));
-    for (auto const c : disassembler_stream.str()) {
-      json_of << AsEscapedUC16ForJSON(c);
-    }
+    json_of << base::JSONEscaped(disassembler_stream.str());
 #endif  // ENABLE_DISASSEMBLER
     json_of << "\"}\n],\n";
     JsonPrintAllSourceWithPositionsWasm(json_of, module,
@@ -3292,7 +3304,8 @@ auto GenerateCodeForTestingHelper(OptimizedCompilationInfo* info,
 
   if (info->trace_turbo_json()) {
     TurboJsonFile json_of(info, std::ios_base::trunc);
-    json_of << "{\"function\":\"" << info->GetDebugName().get()
+    json_of << "{\"function\":\""
+            << base::JSONEscaped(info->GetDebugName().get())
             << "\", \"source\":\"\",\n\"phases\":[";
   }
   // TODO(rossberg): Should this really be untyped?
@@ -3396,7 +3409,8 @@ MaybeHandle<Code> Pipeline::GenerateTurboshaftCodeForTesting(
   if (info->trace_turbo_json()) {
     {
       TurboJsonFile json_of(info, std::ios_base::trunc);
-      json_of << "{\"function\":\"" << info->GetDebugName().get()
+      json_of << "{\"function\":\""
+              << base::JSONEscaped(info->GetDebugName().get())
               << "\", \"source\":\"\",\n\"phases\":[";
     }
     {

@@ -13,6 +13,7 @@
 #include "src/base/atomicops.h"
 #include "src/base/logging.h"
 #include "src/base/platform/time.h"
+#include "src/base/ring-buffer.h"
 #include "src/base/strings.h"
 #include "src/base/thread-id.h"
 #include "src/common/globals.h"
@@ -24,7 +25,6 @@
 #include "src/heap/heap-inl.h"
 #include "src/heap/heap.h"
 #include "src/heap/incremental-marking.h"
-#include "src/heap/memory-balancer.h"
 #include "src/heap/spaces.h"
 #include "src/logging/counters.h"
 #include "src/logging/metrics.h"
@@ -398,7 +398,7 @@ void GCTracer::StartAtomicPause() {
                     named_tracks_->state_track);
 }
 
-void GCTracer::StartInSafepoint(base::TimeTicks time) {
+void GCTracer::StartInSafepoint() {
   SampleAllocation(current_.start_time, heap_->NewSpaceAllocationCounter(),
                    heap_->OldGenerationAllocationCounter(),
                    heap_->EmbedderAllocationCounter(),
@@ -414,7 +414,6 @@ void GCTracer::StartInSafepoint(base::TimeTicks time) {
       (heap_->new_lo_space() ? heap_->new_lo_space()->SizeOfObjects() : 0);
   current_.young_object_size = new_space_size + new_lo_space_size;
   current_.gc_with_stack = heap_->IsGCWithStack();
-  current_.start_atomic_pause_time = time;
 }
 
 void GCTracer::StopInSafepoint(base::TimeTicks time) {
@@ -425,15 +424,10 @@ void GCTracer::StopInSafepoint(base::TimeTicks time) {
       heap_->OldGenerationConsumedBytes();
   current_.end_global_consumed_size = heap_->GlobalConsumedBytes();
   current_.survived_young_object_size = heap_->SurvivedYoungObjectSize();
-  current_.end_atomic_pause_time = time;
 
   // Do not include the GC pause for calculating the allocation rate. GC pause
   // with heap verification can decrease the allocation rate significantly.
   allocation_time_ = time;
-
-  if (v8_flags.memory_balancer) {
-    UpdateMemoryBalancerGCSpeed();
-  }
 }
 
 void GCTracer::StopObservablePause(GarbageCollector collector,
@@ -517,32 +511,6 @@ void GCTracer::StopObservablePause(GarbageCollector collector,
     TRACE_EVENT_INSTANT(TRACE_DISABLED_BY_DEFAULT("v8.gc"), "V8.GC_Heap_Stats",
                         "stats", heap_stats.str().c_str());
   }
-}
-
-void GCTracer::UpdateMemoryBalancerGCSpeed() {
-  DCHECK(v8_flags.memory_balancer);
-  size_t major_gc_bytes = current_.start_object_size;
-  const base::TimeDelta atomic_pause_duration =
-      current_.end_atomic_pause_time - current_.start_atomic_pause_time;
-  const base::TimeDelta blocked_time_taken =
-      atomic_pause_duration + current_.incremental_marking_duration;
-  base::TimeDelta concurrent_gc_time;
-  {
-    base::MutexGuard guard(&background_scopes_mutex_);
-    concurrent_gc_time =
-        background_scopes_[Scope::MC_BACKGROUND_EVACUATE_COPY] +
-        background_scopes_[Scope::MC_BACKGROUND_EVACUATE_UPDATE_POINTERS] +
-        background_scopes_[Scope::MC_BACKGROUND_MARKING] +
-        background_scopes_[Scope::MC_BACKGROUND_SWEEPING];
-  }
-  const base::TimeDelta major_gc_duration =
-      blocked_time_taken + concurrent_gc_time;
-  const base::TimeDelta major_allocation_duration =
-      (current_.end_atomic_pause_time - previous_mark_compact_end_time_) -
-      blocked_time_taken;
-  CHECK_GE(major_allocation_duration, base::TimeDelta());
-
-  heap_->mb_->UpdateGCSpeed(major_gc_bytes, major_gc_duration);
 }
 
 void GCTracer::StopAtomicPause() {
@@ -787,11 +755,6 @@ void GCTracer::SampleAllocation(base::TimeTicks current,
   external_allocations_.Update(
       BytesAndDuration(external_allocated_bytes, allocation_duration));
 
-  if (v8_flags.memory_balancer) {
-    heap_->mb_->UpdateAllocationRate(old_generation_allocated_bytes,
-                                     allocation_duration);
-  }
-
   TRACE_COUNTER(TRACE_DISABLED_BY_DEFAULT("v8.gc"),
                 perfetto::CounterTrack("OldGenerationAllocationThroughput",
                                        named_tracks_->parent_track),
@@ -861,10 +824,6 @@ void GCTracer::AddCompactionEvent(double duration,
                                   size_t live_bytes_compacted) {
   recorded_compactions_.Push(BytesAndDuration(
       live_bytes_compacted, base::TimeDelta::FromMillisecondsD(duration)));
-}
-
-void GCTracer::AddSurvivalRatio(double promotion_ratio) {
-  recorded_survival_ratios_.Push(promotion_ratio);
 }
 
 void GCTracer::AddIncrementalMarkingStep(double duration, size_t bytes) {
@@ -1019,7 +978,6 @@ void GCTracer::PrintNVP() const {
       .p("nodes_copied_in_new", heap_->nodes_copied_in_new_space_)
       .p("nodes_promoted", heap_->nodes_promoted_)
       .p("promotion_ratio", heap_->promotion_ratio_)
-      .p("average_survival_ratio", AverageSurvivalRatio())
       .p("promotion_rate", heap_->promotion_rate_);
 
   switch (current_.type) {
@@ -1420,19 +1378,6 @@ double GCTracer::AllocationThroughputInBytesPerMillisecond() const {
   return NewSpaceAllocationThroughputInBytesPerMillisecond() +
          OldGenerationAllocationThroughputInBytesPerMillisecond();
 }
-
-double GCTracer::AverageSurvivalRatio() const {
-  if (recorded_survival_ratios_.Empty()) return 0.0;
-  double sum = recorded_survival_ratios_.Reduce(
-      [](double a, double b) { return a + b; }, 0.0);
-  return sum / recorded_survival_ratios_.Size();
-}
-
-bool GCTracer::SurvivalEventsRecorded() const {
-  return !recorded_survival_ratios_.Empty();
-}
-
-void GCTracer::ResetSurvivalEvents() { recorded_survival_ratios_.Clear(); }
 
 void GCTracer::NotifyIncrementalMarkingStart() {
   current_.incremental_marking_start_time = base::TimeTicks::Now();

@@ -141,7 +141,7 @@ void MaglevAssembler::StringFromCharCode(RegisterSnapshot register_snapshot,
         __ AllocateTwoByteString(register_snapshot, result, 1);
         __ movw(FieldOperand(result, OFFSET_OF_DATA_START(SeqTwoByteString)),
                 char_code);
-        __ jmp(*done);
+        __ Jump(*done);
       },
       register_snapshot, done, result, char_code, scratch);
   if (char_code_fits_one_byte != nullptr) {
@@ -173,9 +173,8 @@ void MaglevAssembler::StringCharCodeOrCodePointAt(
         DCHECK(!register_snapshot.live_registers.has(index));
         {
           SaveRegisterStateForCall save_register_state(masm, register_snapshot);
-          __ Push(string);
           __ SmiTag(index);
-          __ Push(index);
+          __ Push(string, index);
           __ Move(kContextRegister, masm->native_context().object());
           // This call does not throw nor can deopt.
           if (mode ==
@@ -190,7 +189,7 @@ void MaglevAssembler::StringCharCodeOrCodePointAt(
           __ SmiUntag(kReturnRegister0);
           __ Move(result, kReturnRegister0);
         }
-        __ jmp(*done);
+        __ Jump(*done);
       },
       mode, register_snapshot, done, result, string, index);
 
@@ -272,17 +271,34 @@ void MaglevAssembler::StringCharCodeOrCodePointAt(
   // Is a thin string.
   {
     LoadTaggedField(string, string, offsetof(ThinString, actual_));
-    jmp(&loop, Label::kNear);
+    Jump(&loop, Label::kNear);
   }
 
   bind(&sliced_string);
   {
+    if (mode == BuiltinStringPrototypeCharCodeOrCodePointAt::kCodePointAt) {
+      Label unwrap_sliced;
+#if V8_STATIC_ROOTS_BOOL
+      CompareInt32AndJumpIf(map, StaticReadOnlyRoot::kSlicedOneByteStringMap,
+                            kEqual, &unwrap_sliced, Label::kNear);
+#else
+      testl(instance_type, Immediate(kOneByteStringTag));
+      j(not_zero, &unwrap_sliced, Label::kNear);
+#endif
+      // Unwrapping a two-byte SlicedString loses its end bound; if {index} is
+      // the last code unit of the slice, fall back to the runtime before
+      // unwrapping.
+      leal(scratch1, Operand(index, 1));
+      cmpl(scratch1, FieldOperand(string, offsetof(String, length_)));
+      j(above_equal, deferred_runtime_call);
+      bind(&unwrap_sliced);
+    }
     Register offset = scratch1;
     LoadAndUntagTaggedSignedField(offset, string,
                                   offsetof(SlicedString, offset_));
     LoadTaggedField(string, string, offsetof(SlicedString, parent_));
     addl(index, offset);
-    jmp(&loop, Label::kNear);
+    Jump(&loop, Label::kNear);
   }
 
   bind(&cons_string);
@@ -291,31 +307,36 @@ void MaglevAssembler::StringCharCodeOrCodePointAt(
                 RootIndex::kempty_string);
     j(not_equal, deferred_runtime_call);
     LoadTaggedField(string, string, offsetof(ConsString, first_));
-    jmp(&loop, Label::kNear);  // Try again with first string.
+    Jump(&loop, Label::kNear);  // Try again with first string.
   }
 
   bind(&seq_string);
   {
     Label two_byte_string;
+    // With --debug-code, SeqOneByteStringCharCodeAt below contains several
+    // Check()s whose Abort sequences are slightly larger with 16-byte stack
+    // alignment (see MacroAssembler::Abort), so a near jump may not reach.
+    constexpr Label::Distance kTwoByteDistance =
+        V8_X64_16BYTE_STACK_ALIGNMENT_BOOL ? Label::kFar : Label::kNear;
 #if V8_STATIC_ROOTS_BOOL
     if (InstanceTypeChecker::kTwoByteStringMapBit == 0) {
       TestInt32AndJumpIfAllClear(map,
                                  InstanceTypeChecker::kStringMapEncodingMask,
-                                 &two_byte_string, Label::kNear);
+                                 &two_byte_string, kTwoByteDistance);
     } else {
       TestInt32AndJumpIfAnySet(map, InstanceTypeChecker::kStringMapEncodingMask,
-                               &two_byte_string, Label::kNear);
+                               &two_byte_string, kTwoByteDistance);
     }
 #else
     andl(instance_type, Immediate(kStringEncodingMask));
     cmpl(instance_type, Immediate(kTwoByteStringTag));
-    j(equal, &two_byte_string, Label::kNear);
+    j(equal, &two_byte_string, kTwoByteDistance);
 #endif
     // The result of one-byte string will be the same for both modes
     // (CharCodeAt/CodePointAt), since it cannot be the first half of a
     // surrogate pair.
     SeqOneByteStringCharCodeAt(result, string, index);
-    jmp(result_fits_one_byte);
+    Jump(result_fits_one_byte);
     bind(&two_byte_string);
 
     if (mode == BuiltinStringPrototypeCharCodeOrCodePointAt::kCharCodeAt) {
@@ -324,10 +345,18 @@ void MaglevAssembler::StringCharCodeOrCodePointAt(
     } else {
       DCHECK_EQ(mode,
                 BuiltinStringPrototypeCharCodeOrCodePointAt::kCodePointAt);
+      DCHECK_NE(string, index);
+      // {result} is written before the trailing-surrogate lookahead, which
+      // still needs {string} and {index}. Preserve whichever one {result}
+      // aliases.
       Register string_backup = string;
+      Register index_backup = index;
       if (result == string) {
         string_backup = scratch2;
         movq(string_backup, string);
+      } else if (result == index) {
+        index_backup = scratch2;
+        movl(index_backup, index);
       }
       movzxwl(result, FieldOperand(string, index, times_2,
                                    OFFSET_OF_DATA_START(SeqTwoByteString)));
@@ -340,13 +369,13 @@ void MaglevAssembler::StringCharCodeOrCodePointAt(
 
       Register length = scratch1;
       StringLength(length, string_backup);
-      incl(index);
-      cmpl(index, length);
+      incl(index_backup);
+      cmpl(index_backup, length);
       j(greater_equal, *done);
 
       Register second_code_point = scratch1;
       movzxwl(second_code_point,
-              FieldOperand(string_backup, index, times_2,
+              FieldOperand(string_backup, index_backup, times_2,
                            OFFSET_OF_DATA_START(SeqTwoByteString)));
       movl(scratch2, second_code_point);
       andl(scratch2, Immediate(0xfc00));
@@ -432,7 +461,7 @@ void MaglevAssembler::TruncateDoubleToInt32(Register dst, DoubleRegister src) {
         // Avoid using `pop` to not mix implicit and explicit rsp updates.
         __ movl(dst, MemOperand(rsp, 0));
         __ addq(rsp, Immediate(kScratchSize));
-        __ jmp(*done);
+        __ Jump(*done);
       },
       src, dst, done);
   bind(*done);
@@ -592,9 +621,13 @@ void MaglevAssembler::Prologue(Graph* graph) {
   // Save arguments in frame.
   // TODO(leszeks): Consider eliding this frame if we don't make any calls
   // that could clobber these registers.
-  Push(kContextRegister);
-  Push(kJSFunctionRegister);              // Callee's JS function.
-  Push(kJavaScriptCallArgCountRegister);  // Actual argument count.
+  // These slots are part of the fixed frame header (not outgoing arguments),
+  // so use MacroAssembler::Push: MaglevAssembler::Push would add an argument
+  // padding slot per push under V8_X64_16BYTE_STACK_ALIGNMENT.
+  MacroAssembler::Push(kContextRegister);
+  MacroAssembler::Push(kJSFunctionRegister);  // Callee's JS function.
+  MacroAssembler::Push(
+      kJavaScriptCallArgCountRegister);  // Actual argument count.
 
   // Initialize stack slots.
   if (graph->tagged_stack_slots() > 0) {

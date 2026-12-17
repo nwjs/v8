@@ -25,7 +25,7 @@ Run all commands from the root of the V8 checkout.
 
 ### Build the fuzzing d8
 
-The target is a d8 with coverage instrumentation, built with `v8_redline=true`:
+The target is a d8 with coverage instrumentation, built with `v8_redline=true` (or `v8_fuzzilli=true`):
 
 ```shell
 gn gen out/fuzzbuild --args='is_debug=false dcheck_always_on=true v8_enable_debug_code=true v8_static_library=true v8_enable_verify_heap=true v8_redline=true v8_enable_backtrace=true v8_enable_partition_alloc=false v8_enable_builtins_profiling=true sanitizer_coverage_flags="inline-bool-flag" target_cpu="x64" use_remoteexec=true'
@@ -107,7 +107,7 @@ out/redline/redline fuzz --d8=out/fuzzbuild/d8 --preset=maglev --jobs=4 --durati
 | `fast/` | FAST: the syntax tree, the arena, the lexer, the parser, the printer and the scope analysis. |
 | `generators/` | The code generators, the expression synthesis that they share (`CodeGen`), and the Wasm module generator. |
 | `minimizer/` | The minimizer and its reducers. |
-| `mutators/` | The mutators. `Explore` and `Probing` run the program in the target before they choose a change. |
+| `mutators/` | The mutators. `Explore`, `Probing` and `Fixup` run the program in the target before they choose a change. |
 | `presets/` | The built-in presets: one JSON configuration for each area of V8. |
 | `skills/` | The skills for AI agents: the presubmit checks, the A/B tests, the known bugs, change-based fuzzing, the generators and ASD-STE100. [AGENTS.md](AGENTS.md) lists them. |
 | `testdata/` | The golden traces of `redline selftest --offline`. [testdata/README.md](testdata/README.md) describes them. |

@@ -21,6 +21,8 @@
 
 namespace redline {
 
+class Environment;
+
 // Coarse value types used to pick plausible operands and methods. This is
 // not a type system; it is a guess derived from declarations.
 enum class JsType : uint8_t {
@@ -120,7 +122,7 @@ struct PrivateName {
 // lazily after structural edits (Invalidate()).
 class Builder {
  public:
-  Builder(fast::Tree* tree, Random* rng);
+  Builder(fast::Tree* tree, Random* rng, const Environment* env = nullptr);
   ~Builder();
   Builder(const Builder&) = delete;
   Builder& operator=(const Builder&) = delete;
@@ -128,6 +130,8 @@ class Builder {
   fast::Tree* tree() { return tree_; }
   Random& rng() { return *rng_; }
   fast::Program* root() { return tree_->root(); }
+  void SetEnvironment(const Environment* env) { env_ = env; }
+  const Environment* env() const { return env_; }
 
   // Scope analysis and parent map, (re)computed on demand.
   fast::ScopeAnalysis& scopes();
@@ -135,6 +139,13 @@ class Builder {
   // Must be called after every structural edit done outside the Builder's
   // own primitives.
   void Invalidate();
+
+  // Restricts slot and node queries to `focus_root` when non-null.
+  // Pass nullptr to query the full tree.
+  void SetFocusSubtree(const fast::Node* focus_root) {
+    focus_root_ = focus_root;
+  }
+  const fast::Node* focus_subtree() const { return focus_root_; }
 
   // --- statement lists ------------------------------------------------------
 
@@ -244,7 +255,9 @@ class Builder {
   static std::vector<Variable> OfType(const std::vector<Variable>& candidates,
                                       JsType type);
   JsType GuessType(const fast::Binding* binding);
-  static JsType GuessType(const fast::Expression* expression);
+  JsType GuessExpressionType(const fast::Expression* expression);
+  static JsType GuessType(const fast::Expression* expression,
+                          const Environment* env = nullptr);
 
   // Bindings that are declared (only) inside `nodes` and referenced outside
   // them: removing the nodes, or moving them into a block, would turn those
@@ -256,6 +269,10 @@ class Builder {
 
   // --- facts about variables
   // --------------------------------------------------
+
+  // Most parameters that `InfoOf()` records for one function or constructor.
+  // Derived method arity uses the same bound.
+  static constexpr size_t kMaxRecordedParameters = 16;
 
   // The facts about the variable `name`. A generator records here what it
   // knows about a variable that it declares. If nothing is recorded for
@@ -283,14 +300,24 @@ class Builder {
   void EnsureUsedNames();
   // The entry of `name` in binding_info_, derived from the tree if new.
   BindingInfo& InfoEntry(std::string_view name);
+  JsType GuessBindingType(const fast::Binding* binding, int depth);
+  static JsType GuessExpression(Builder* builder, const Environment* env,
+                                const fast::Expression* expression, int depth);
+  static JsType GuessFunctionReturnType(Builder* builder,
+                                        const Environment* env,
+                                        const fast::FunctionData* fn,
+                                        int depth);
   Variable ToVariable(fast::Binding* binding);
   static int LeadingDirectives(const std::vector<fast::Statement*>& list);
   fast::Node* AnchorNodeFor(const Slot& slot, int32_t* position);
+  fast::Node* ResolveFocusRoot();
   template <typename F>
-  void ForEachStatementList(F&& f);
+  void ForEachStatementList(fast::Node* start, F&& f);
 
   fast::Tree* tree_;
   Random* rng_;
+  const Environment* env_ = nullptr;
+  const fast::Node* focus_root_ = nullptr;
   std::unique_ptr<fast::ScopeAnalysis> scopes_;
   // Parent of each node, indexed by Node::id (nullptr for the root and for
   // nodes created after the map was built).

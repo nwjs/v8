@@ -1116,8 +1116,18 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
       if (mode > RecordWriteMode::kValueIsPointer) {
         __ JumpIfSmi(value, ool->exit());
       }
-      __ CheckPageFlag(object, MemoryChunk::kPointersFromHereAreInterestingMask,
-                       ne, ool->entry());
+      if (mode == RecordWriteMode::kValueIsMap) {
+        // Maps are never allocated in the young generation, so storing a map
+        // never requires the generational barrier. The barrier is thus only
+        // needed while marking. Checking the marking flag instead of the page
+        // flags of the host object avoids jumping to the out-of-line code for
+        // each map store into an old object.
+        __ JumpIfMarking(ool->entry());
+      } else {
+        __ CheckPageFlag(object,
+                         MemoryChunk::kPointersFromHereAreInterestingMask, ne,
+                         ool->entry());
+      }
       __ bind(ool->exit());
       break;
     }
@@ -4008,17 +4018,11 @@ void CodeGenerator::AssembleConstructFrame() {
     Label done;
 
     // If the frame is bigger than the stack, we throw the stack overflow
-    // exception unconditionally. Thereby we can avoid the integer overflow
-    // check in the condition code.
+    // exception unconditionally. Otherwise check that at least {stack_space}
+    // bytes remain between {sp} and the real stack limit without 32-bit
+    // wraparound at either end of the address space.
     if (stack_space < static_cast<size_t>(v8_flags.stack_size) * KB) {
-      UseScratchRegisterScope temps(masm());
-      Register stack_limit = temps.Acquire();
-      __ LoadStackLimit(stack_limit, StackLimitKind::kRealStackLimit);
-      if (stack_space > 0) {
-        __ add(stack_limit, stack_limit,
-               Operand(static_cast<int32_t>(stack_space)));
-      }
-      __ cmp(sp, stack_limit);
+      __ CompareRealStackLimit(static_cast<uint32_t>(stack_space));
       __ b(cs, &done);
     }
 

@@ -203,6 +203,9 @@ class Committee final {
     DCHECK_IMPLIES(IsArrayList(o),
                    maybe_host.has_value() &&
                        IsTemplateInfoWithProperties(maybe_host.value()));
+    DCHECK_IMPLIES(
+        IsFunctionTemplateRareData(o),
+        maybe_host.has_value() && IsFunctionTemplateInfo(maybe_host.value()));
     return true;
   }
 
@@ -270,13 +273,19 @@ class Committee final {
     // v8::FunctionTemplate::SealAndPrepareForPromotionToReadOnly(..).
     return o->should_promote_to_read_only() ? kPromote : kReject;
   }
-  DEF_PROMO_CANDIDATE(FunctionTemplateRareData)
+  // The rare data stays mutable unless its v8::FunctionTemplate was explicitly
+  // requested to be promoted to RO space.
+  DEF_MATCH_HOST_CANDIDATE(FunctionTemplateRareData)
 
   static PromoRecommendation GetPromoRecommendationCode(Committee* committee,
                                                         Isolate* isolate,
                                                         Tagged<Code> o) {
-    return Builtins::kCodeObjectsAreInROSpace && o->is_builtin() ? kPromote
-                                                                 : kReject;
+    // Only embedded builtins can live in RO space. Copies of the interpreter
+    // entry trampoline have a builtin id but an on-heap InstructionStream.
+    return Builtins::kCodeObjectsAreInROSpace && o->is_builtin() &&
+                   !o->has_instruction_stream()
+               ? kPromote
+               : kReject;
   }
   static PromoRecommendation GetPromoRecommendationCodeWrapper(
       Committee* committee, Isolate* isolate, Tagged<CodeWrapper> o) {
@@ -303,7 +312,7 @@ class Committee final {
     // verbatim, preserving dead objects. As a workaround, exclude this builtin
     // id from RO allocation.
     // TODO(jgruber): A better solution. Remove the liveness assumption (see
-    // test-heap-profiler.cc)? Overwrite dead RO objects with fillers
+    // heap-profiler-unittest.cc)? Overwrite dead RO objects with fillers
     // pre-serialization? Implement a RO GC pass pre-serialization?
     if (o->HasBuiltinId() && o->builtin_id() != Builtin::kIllegal) {
       // Any uncompiled builtin SFI must have a script and have been rejected

@@ -17,6 +17,7 @@
 #include "src/codegen/x64/register-x64.h"
 #include "src/compiler/backend/simd-shuffle.h"
 #include "src/compiler/linkage.h"
+#include "src/execution/x64/frame-constants-x64.h"
 #include "src/flags/flags.h"
 #include "src/heap/mutable-page.h"
 #include "src/wasm/baseline/liftoff-assembler.h"
@@ -46,6 +47,10 @@ static_assert((kLiftoffAssemblerFpCacheRegs &
                DoubleRegList{kScratchDoubleReg, kScratchDoubleReg2})
                   .is_empty(),
               "scratch registers must not be used as cache registers");
+static_assert(kLiftoffAssemblerGpCacheRegs ==
+              WasmDebugBreakFrameConstants::kPushedGpRegs);
+static_assert(kLiftoffAssemblerFpCacheRegs ==
+              WasmDebugBreakFrameConstants::kPushedFpRegs);
 
 inline constexpr Operand GetStackSlot(int offset) {
   return Operand(rbp, -offset);
@@ -56,22 +61,31 @@ constexpr Operand kInstanceDataOperand =
 
 constexpr Operand kOSRTargetSlot = GetStackSlot(kOSRTargetOffset);
 
+// Cold path of {GetMemOp} for offsets that do not fit in 31 bits. Materializes
+// the offset in {kScratchRegister2}. V8_NOINLINE keeps it out of the fast path,
+// V8_PRESERVE_MOST avoids caller-saved spills when {GetMemOp} is inlined into
+// callers, and inline allows multiple definitions across translation units.
+V8_NOINLINE V8_PRESERVE_MOST inline Operand GetMemOp_Slow(
+    LiftoffAssembler* assm, Register addr, Register offset_reg,
+    uintptr_t offset_imm, ScaleFactor scale_factor) {
+  Register scratch = kScratchRegister2;
+  assm->MacroAssembler::Move(scratch, offset_imm);
+  if (offset_reg != no_reg) assm->addq(scratch, offset_reg);
+  return Operand(addr, scratch, scale_factor, 0);
+}
+
 // Note: The returned Operand might contain {kScratchRegister2}; make sure not
 // to clobber that until after the last use of the Operand.
 inline Operand GetMemOp(LiftoffAssembler* assm, Register addr,
                         Register offset_reg, uintptr_t offset_imm,
                         ScaleFactor scale_factor = times_1) {
-  if (is_uint31(offset_imm)) {
+  if (V8_LIKELY(is_uint31(offset_imm))) {
     int32_t offset_imm32 = static_cast<int32_t>(offset_imm);
     return offset_reg == no_reg
                ? Operand(addr, offset_imm32)
                : Operand(addr, offset_reg, scale_factor, offset_imm32);
   }
-  // Offset immediate does not fit in 31 bits.
-  Register scratch = kScratchRegister2;
-  assm->MacroAssembler::Move(scratch, offset_imm);
-  if (offset_reg != no_reg) assm->addq(scratch, offset_reg);
-  return Operand(addr, scratch, scale_factor, 0);
+  return GetMemOp_Slow(assm, addr, offset_reg, offset_imm, scale_factor);
 }
 
 inline void LoadFromStack(LiftoffAssembler* assm, LiftoffRegister dst,
@@ -196,7 +210,7 @@ int LiftoffAssembler::PrepareStackFrame() {
   return offset;
 }
 
-void LiftoffAssembler::CallFrameSetupStub(int declared_function_index) {
+void LiftoffAssembler::CallFrameSetupStub(int defined_function_index) {
 // The standard library used by gcc tryjobs does not consider `std::find` to be
 // `constexpr`, so wrap it in a `#ifdef __clang__` block.
 #ifdef __clang__
@@ -207,7 +221,7 @@ void LiftoffAssembler::CallFrameSetupStub(int declared_function_index) {
 #endif
 
   LoadConstant(LiftoffRegister(kLiftoffFrameSetupFunctionReg),
-               WasmValue(declared_function_index));
+               WasmValue(defined_function_index));
   CallBuiltin(Builtin::kWasmLiftoffFrameSetup);
 }
 
@@ -371,7 +385,7 @@ bool LiftoffAssembler::NeedsAlignment(ValueKind kind) {
   return is_reference(kind);
 }
 
-void LiftoffAssembler::CheckTierUp(int declared_func_index, int budget_used,
+void LiftoffAssembler::CheckTierUp(int defined_func_index, int budget_used,
                                    Label* ool_label,
                                    const FreezeCacheState& frozen) {
   Register instance_data = cache_state_.cached_instance_data;
@@ -385,7 +399,7 @@ void LiftoffAssembler::CheckTierUp(int declared_func_index, int budget_used,
        FieldMemOperand(instance_data,
                        WasmTrustedInstanceData::kTieringBudgetArrayOffset));
 
-  int offset = kInt32Size * declared_func_index;
+  int offset = kInt32Size * defined_func_index;
   subl(Operand{budget_array, offset}, Immediate(budget_used));
   j(negative, ool_label);
 }
@@ -414,6 +428,7 @@ void LiftoffAssembler::LoadConstant(LiftoffRegister reg, WasmValue value) {
 }
 
 void LiftoffAssembler::PrepareDebugTrap(MessageTemplate message) {
+  if constexpr (V8_X64_16BYTE_STACK_ALIGNMENT_BOOL) PushTaggedStackPadding();
   Push(Smi::FromInt(static_cast<int>(message)));
 }
 
@@ -5325,6 +5340,7 @@ void LiftoffAssembler::TailCallIndirect(
 }
 
 void LiftoffAssembler::CallBuiltin(Builtin builtin) {
+  DCHECK(!Builtins::BypassesReturnAddressPrediction(builtin));
   if (builtin != Builtin::kWasmLiftoffFrameSetup) {
     // {kWasmLiftoffFrameSetup} is called at function entry before {rbp} is
     // pushed, while {rsp} still points to the caller's return address

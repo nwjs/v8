@@ -327,7 +327,7 @@ class ConstantInDictionaryPrototypeChainDependency final
         property_name_{property_name},
         constant_{constant},
         kind_{kind} {
-    DCHECK(V8_DICT_PROPERTY_CONST_TRACKING_BOOL);
+    DCHECK(V8_DICT_PROTOTYPES_BOOL);
   }
 
   // Checks that |constant_| is still the value of accessing |property_name_|
@@ -1321,11 +1321,6 @@ bool CompilationDependencies::DependOnProtector(PropertyCellRef cell) {
   return true;
 }
 
-bool CompilationDependencies::DependOnMegaDOMProtector() {
-  return DependOnProtector(
-      MakeRef(broker_, broker_->isolate()->factory()->mega_dom_protector()));
-}
-
 bool CompilationDependencies::DependOnNoProfilingProtector() {
   // A shortcut in case profiling was already enabled but the interrupt
   // request to invalidate NoProfilingProtector wasn't processed yet.
@@ -1363,6 +1358,11 @@ bool CompilationDependencies::DependOnArrayIteratorProtector() {
 bool CompilationDependencies::DependOnArraySpeciesProtector() {
   return DependOnProtector(MakeRef(
       broker_, broker_->isolate()->factory()->array_species_protector()));
+}
+
+bool CompilationDependencies::DependOnRegExpSpeciesProtector() {
+  return DependOnProtector(MakeRef(
+      broker_, broker_->isolate()->factory()->regexp_species_protector()));
 }
 
 bool CompilationDependencies::DependOnNoElementsProtector() {
@@ -1448,6 +1448,9 @@ V8_INLINE void TraceInvalidCompilationDependency(
 }
 
 bool CompilationDependencies::Commit(Handle<Code> code) {
+  DCHECK_IMPLIES(
+      !broker_->is_context_slot_not_assigned_unreliable(),
+      !broker_->isolate()->is_context_slot_not_assigned_unreliable());
   if (!PrepareInstall()) return false;
 
   {

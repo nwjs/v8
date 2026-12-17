@@ -73,6 +73,14 @@ If you do not have remote build execution, remove `use_remoteexec=true` from the
 REPRL (read, eval, print, reset loop) keeps one d8 process alive.
 Redline sends a program, d8 runs it and reports the result, and then d8 waits for the next program.
 
+### 1.1 Use a Fuzzilli d8
+
+Redline also runs a d8 that has `v8_fuzzilli=true` instead of `v8_redline=true`.
+It detects this layout from the shared memory (`--target-kind=auto`, or `--target-kind=fuzzilli`).
+In this mode, all edges count as code edges.
+The shared memory of Fuzzilli has no region table, no coverage counters and no build ID.
+Change-based fuzzing (`--targets`, section 7.9) needs `v8_redline=true`.
+
 ## 2. Build Redline
 
 Redline is a normal V8 executable. It needs no coverage instrumentation.
@@ -402,13 +410,14 @@ A reducer keeps only what its oracle measures.
 | Oracle | The reduced program must |
 |---|---|
 | `edges` (default) | reach the same stable edges. With `--baseline=FILE`, only the edges that `FILE` does not reach count. |
-| `crash` | crash. Any crash is sufficient. |
+| `crash` | crash with the signature of the first run. With `--any-crash`, any crash is sufficient. |
 | `fail` | throw the same uncaught exception, with the same type and message. |
 | `output` | have the same outcome and print the same output. |
 
 `--reducer=NAME,...` runs only these reducers, in this order.
 Without it, `minimize` runs all reducers.
-A session runs only `statements`, `unwrap`, `lists` and `expressions`, unless the configuration key `stages.minimize.reducers` names other reducers.
+A session runs only `dataflow`, `statements`, `unwrap`, `lists` and `expressions`, unless the configuration key `stages.minimize.reducers` names other reducers.
+For a crash, a session runs all reducers, `dataflow` first. The configuration key `crash_minimizer.reducers` sets another list.
 
 ### 5.6 Selection strategies
 
@@ -449,8 +458,10 @@ cat experimental/redline/presets/maglev.json
 ```
 
 - `d8_extra_args` adds flags to the d8 flags, like `--d8-extra-args`.
-- `randomize_d8_flags` gives each new d8 process a random set of extra flags, for example `--maglev-assert`. The `flags.*` tunables set their probabilities.
-  `d8_flag_profile` selects the list of random flags: `maglev` (the default) or `turbolev`.
+- `randomize_d8_flags` gives each new d8 process a random set of extra flags, for example `--maglev-assert`.
+  `d8_flag_profile` selects the list of random flags: `maglev` (the default), `turbolev`, `runtime`, `fuzzilli` (`presets/fuzzilli.json`) or `fuzzilli-wasm` (`presets/wasm.json`).
+  The `flags.*` tunables set the probabilities of `maglev`, `turbolev` and `runtime`. The `fuzzilli` and `fuzzilli-wasm` profiles use the fixed probabilities of Fuzzilli.
+  `d8_trials` (`--d8-trials=PATH`) also draws the d8 trials of a trials file of ClusterFuzz, for example `tools/clusterfuzz/trials/clusterfuzz_trials_config.json`.
 - `selection` sets the strategies. `weights` sets the base weight of the named generators. The other generators keep their default weights.
 
 `--preset=maglev` loads `presets/maglev.json`. `--preset=FILE.json` loads any file.
@@ -480,6 +491,17 @@ out/redline/redline fuzz --preset=maglev --dump-config
 The output lists every key, every weight and every tunable with its value.
 The command needs no target.
 You can edit the output and give it back with `--config`.
+
+Print random d8 flag sets of a preset:
+
+```shell
+out/redline/redline flags --preset=maglev --n=5 --seed=1
+```
+
+Two scripts in `experimental/redline/tools/` check the random d8 flags.
+`tools/d8_flag_sync.py` compares the `flags.*` tunables with the V8 fuzz configurations and with Fuzzilli (`--fuzzilli=PATH`, `--d8=out/fuzzbuild/d8`).
+`tools/d8_flag_effect.py` runs `d8` with `--print-flag-values` on a baseline and on `N` draws of each preset (`--d8=out/fuzzbuild/d8`).
+It reports contradictions, silently changed flags and no-op flags.
 
 ## 7. Fuzz your area
 
@@ -669,6 +691,7 @@ When a worker finds a crash, Redline does these steps:
    For a state-dependent crash, Redline writes these programs and the crash program into one d8 bundle. Then it runs the bundle in plain d8 processes with `--bundle-reprl`.
 3. If the crash still does not reproduce, Redline searches for d8 flags that make it reproduce. This is the amplify step.
 4. Redline minimizes a reproducible crash. The minimized program must give the same crash signature.
+   The minimizer reduces the prelude and the program together, so it also removes the prelude statements that the crash does not need.
 5. Redline saves the files, and adds the signature to `crashes/signatures.txt`.
 
 The log shows one line for each saved crash:
@@ -683,9 +706,11 @@ The file names contain the signal number and a hash:
 |---|---|
 | `crash_sig6_<hash>.js` | The minimized program, or the original program if Redline did not minimize it. |
 | `crash_sig6_<hash>.orig.js` | The original program, if Redline minimized it. |
+| `crash_sig6_<hash>.repro.js` | If the minimizer reduced the prelude and the program together: the prelude statements that the crash needs and the minimized program. d8 runs it without the prelude. |
 | `crash_sig6_<hash>.txt` | The report: the signature, the reproduction runs, the minimization, and the output of d8. |
 | `crash_sig6_<hash>.history/` | For a state-dependent crash only: the programs to run first, in their order. |
 | `crash_sig6_<hash>.bundle.js` | For a state-dependent crash only: the programs to run first and the crash program, in one file for `d8 --bundle-reprl`. |
+| `crash_sig6_<hash>.bundle.min.js` | For a state-dependent crash only, if Redline minimized the bundle: the minimized bundle. |
 | `signatures.txt` | One line for each crash signature. |
 
 The `.js` file starts with a header:
@@ -720,9 +745,78 @@ Reproduce the crash without Redline, with the d8 command line of the header:
 $(sed -n 's|^// d8 ||p' "$CRASH") "$CRASH"
 ```
 
-The crash files do not contain the prelude, and `exec`, `replay` and d8 do not add it.
+The `.js` and `.orig.js` files do not contain the prelude, and `replay`, d8 and `exec` without `--prelude` do not add it.
 If the program calls an mjsunit assertion function, it fails in these commands before it gets to the crash.
 `redline minimize` adds the prelude, so use it for these programs.
+If the session ran with the tunable `prelude.on_demand`, give the same value to `redline minimize`, for example `--tunable=prelude.on_demand=1`.
+`prelude.on_demand` works only with the default prelude. Another prelude stays whole for each program, with a warning.
+The report of such a crash has the line `prelude: on demand`. The line gives the value of the tunable and the number of prelude statements of the original program.
+A minimized program can get fewer statements.
+`redline exec --prelude=default` also adds the prelude.
+
+The `.repro.js` file has the prelude statements that the crash needs. Its first line is the signature, and its second line is the d8 command that runs it.
+The command has absolute paths, so it works in each directory:
+
+```shell
+$(sed -n 's|^// run: ||p' /tmp/redline-typedarray/crashes/crash_sig6_<hash>.repro.js)
+```
+
+The report gives the result of the minimization:
+
+```text
+minimized: yes (<n> tests, <n> -> <n> nodes)
+min_time_ms: <n>
+min_budget_exhausted: no
+min_stop: fixed_point
+min_tree: prelude and program
+min_prelude_statements: <n> -> <n>
+min_script_nodes: <n> -> <n>
+min_program_verified: yes
+repro: crash_sig6_<hash>.repro.js
+repro_bytes: <n>
+repro_flags: <the d8 flags of the run line>
+repro_flags_note: <n> -> <n> flags in <n> tests, <n> processes, <n> s
+repro_rate: 5/5
+repro_rate_note: the bar is 5 of 5
+```
+
+- `min_stop` tells why the minimization stopped: `fixed_point` (no reducer found more to remove), `budget` (the tests or the time of `crash_minimizer` ran out) or `rounds` (`crash_minimizer.max_rounds`).
+  `stopped` tells that the session stopped, and `skipped` tells that the minimizer did not run.
+- `min_tree` tells what the minimizer reduced: `prelude and program`, or `program alone` and the reason.
+  For an amplified crash, it is `prelude and program`, `program, without a prelude`, or `not minimized:` and the reason.
+  For the program alone, there is no `.repro.js` file.
+- The node counts of the `minimized:` line are the counts of the program alone, as in the `.js` file.
+  `min_script_nodes` gives the nodes of the prelude and the program together, and `min_prelude_statements` gives the top-level statements of the prelude, before and after the minimization.
+- `min_program_verified: yes` tells that the minimized program also crashes behind its prelude. Then the `.js` file has this program.
+  With `prelude.on_demand`, this prelude is the part for the minimized program.
+  If the value is `no`, the `.js` file has the original program, and the report says `minimized: no`.
+  But `signatures.txt` counts the crash as minimized, because its `.repro.js` file has the minimized script.
+- `repro_flags` gives the d8 flags of the `run:` line: the flags of the target that the crash needs.
+  `--single-threaded`, `--random-seed` and `--stress-runs` stay if the target has them.
+  Redline finds them with fresh plain d8 processes (`crash_flag_runs`, `crash_flag_processes` and `crash_flag_budget_sec` set the search).
+  For an amplified crash, the search uses the test of the amplified crash instead of `crash_flag_runs`.
+  If the script does not crash in plain d8 processes with all flags, `repro_flags` has all flags, and `repro_flags_note` tells why.
+- `repro_rate` gives the last count of the rate check: the plain d8 runs that crashed with the signature, in 5 runs. If the search is on and `crash_flag_runs` is larger, the check uses `crash_flag_runs` runs.
+  The flags of the search stay only if all runs crash. Else `repro_flags` has all flags, and `repro_rate_note` tells why.
+  If a count stops early, `repro_rate` gives the runs until the stop.
+
+An amplified crash (`amplified: yes`) can also get a `.repro.js` file.
+Its tests run in plain d8 processes with the flags of the amplify step, and the report gives the test in `min_oracle`:
+
+```text
+min_oracle: 1 of 2 plain d8 runs with the amplified flags
+repro_flags: --stress-runs=<n>
+repro_rate: 5/5
+repro_rate_note: the bar is 4 of 5
+```
+
+For an amplified crash, `repro_rate` counts as many runs as the amplify step plans.
+If it is below the bar of the amplify step, or if the check stops early, Redline writes no `.repro.js` file, and `repro_rate_note` tells why.
+`crash_amplified_budget_sec` limits the tests of the minimizer for an amplified crash. This time limit starts after the start check.
+The last check, the flag search and the rate check run after this time limit.
+
+The `.js` file of an amplified crash keeps the original program, so the report says `minimized: no`.
+The `run:` line of the `.repro.js` file has no `--random-seed`, so d8 uses a new random seed in each run, as in the amplify step.
 
 Minimize the crash again, for example with all reducers and a larger budget:
 
@@ -734,7 +828,7 @@ out/redline/redline minimize --d8=out/fuzzbuild/d8 --d8-extra-args=--jit-fuzzing
 [<time> I] [minimize] <n> -> <n> nodes (<n>%), <n> tests (<n> accepted, 0 syntax-rejected) in <n> s; property HOLDS on the result
 ```
 
-The `crash` oracle of `minimize` accepts any crash, not only the signature of the session.
+The `crash` oracle of `minimize` keeps the crash signature of the first run. `--any-crash` accepts any crash.
 Run the result with `exec --print-output`, and compare its stderr with the report.
 
 After a change in V8, run all crash files of a session again:
@@ -770,6 +864,9 @@ out/fuzzbuild/d8 --expose-gc --allow-natives-syntax --fuzzing --bundle-reprl /tm
 
 Use the d8 flags of the session. The `run:` line at the top of the bundle gives them.
 The report gives the plain d8 runs of the bundle that crashed with the same signature in `bundle_rate`.
+If the bundle crashed, Redline minimizes it: it removes the history parts that the crash does not need, and it reduces each part.
+Redline writes the result to `crash_sig6_<hash>.bundle.min.js`, and the `.bundle.js` file stays the original bundle.
+`bundle_min` names the file, `bundle_min_rate` gives its plain d8 runs that crashed with the signature, and `bundle_min_note` gives the result.
 
 ### 7.9 Fuzz the changes of a CL (change-based fuzzing)
 

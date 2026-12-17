@@ -38,11 +38,22 @@
 #define DISALLOW_UNSAFE_FLAG(flag) DISALLOW_UNSAFE_FLAG_IF(true, flag)
 
 // With FLAG_MODE_DECLARE we declare the fields in the {FlagValues} struct.
-// Read-only flags are static constants instead of fields.
+// Read-only flags are empty non-static structs with [[no_unique_address]] so
+// they occupy no storage and can still be read uniformly via v8_flags.<name>
+// without triggering readability-static-accessed-through-instance.
 #if defined(FLAG_MODE_DECLARE)
 #define FLAG_FULL(ftype, ctype, nam, def, cmt) FlagValue<ctype> nam{def};
-#define FLAG_READONLY(ftype, ctype, nam, def, cmt) \
-  static constexpr FlagValue<ctype> nam{def};
+#define FLAG_READONLY(ftype, ctype, nam, def, cmt)                \
+  struct FlagValue_##nam {                                        \
+    using underlying_type = ctype;                                \
+    using is_readonly_flag = void;                                \
+    /* Implicitly convert to a {ctype}. Not marked {constexpr} so \
+     * we do not get compiler warnings about dead code. */        \
+    operator ctype() const { return def; }                        \
+    constexpr ctype value() const { return def; }                 \
+    FlagValue_##nam& operator=(const FlagValue_##nam&) = delete;  \
+  };                                                              \
+  V8_NO_UNIQUE_ADDRESS FlagValue_##nam nam{};
 
 // We need to define all of our default values so that the Flag structure can
 // access them by pointer.  These are just used internally inside of one .cc,
@@ -395,9 +406,6 @@ DEFINE_BOOL(builtin_subclassing, true,
 DEFINE_BOOL(enable_sharedarraybuffer_per_context, false,
             "enable the SharedArrayBuffer constructor per context")
 
-DEFINE_BOOL(js_nonextensible_applies_to_private, false,
-            "non-extensibility includes private fields")
-
 DEFINE_EXPERIMENTAL_FEATURE(
     for_of_optimization,
     "Experimental flag for improving ForOf loops on ArrayIterator")
@@ -411,7 +419,7 @@ DEFINE_BOOL(icu_timezone_data, true, "get information about timezones from ICU")
 DEFINE_STRING(icu_datetime_compat_lang, "*",
               "limits ICU date time compat changes to the given language")
 DEFINE_BOOL(
-    intl_date_time_pattern_generator_cache_eviction, false,
+    intl_date_time_pattern_generator_cache_eviction, true,
     "enable 9-entry cache eviction in DateTimePatternGeneratorCache")
 DEFINE_BOOL(use_icu4x_normalizer, false, "use ICU4X normalizer")
 #ifdef V8_ENABLE_ECMA402_ICU4X
@@ -670,7 +678,6 @@ DEFINE_DEVELOPER_FLAG(trace_maglev_truncation, "trace maglev truncation pass")
 
 DEFINE_WEAK_IMPLICATION(maglev_future, maglev_speculative_hoist_phi_untagging)
 DEFINE_WEAK_IMPLICATION(maglev_future, maglev_inline_api_calls)
-DEFINE_WEAK_IMPLICATION(maglev_future, maglev_escape_analysis)
 
 DEFINE_BOOL(turbolev_truncated_int32_phis, true,
             "Enable truncated to int32 representation in the phi selector")
@@ -868,6 +875,9 @@ DEFINE_BOOL(
 DEFINE_BOOL_READONLY(dict_property_const_tracking,
                      V8_DICT_PROPERTY_CONST_TRACKING_BOOL,
                      "Use const tracking on dictionary properties")
+DEFINE_BOOL_READONLY(dict_prototypes, V8_DICT_PROTOTYPES_BOOL,
+                     "Keep prototypes in dictionary mode and track prototype "
+                     "validity cell dependencies on dictionary properties")
 
 DEFINE_BOOL(script_context_cells, true,
             "Use context cells in script contexts, ie, const tracking let and "
@@ -1319,9 +1329,6 @@ DEFINE_BOOL(shared_strings, false, "allow sharing of strings")
 DEFINE_IMPLICATION(shared_strings, shared_heap)
 DEFINE_BOOL_READONLY(shared_string_table, false,
                      "DEPRECATED. internalize strings into shared table")
-DEFINE_BOOL_READONLY(always_use_string_forwarding_table, false,
-                     "use string forwarding table instead of thin strings for "
-                     "all strings (experimental)")
 
 DEFINE_SIZE_T(initial_shared_heap_size, 0,
               "initial size of the shared heap (in Mbytes); "
@@ -1462,7 +1469,7 @@ DEFINE_BOOL(
     trace_turbo_stack_accesses, false,
     "trace stack load/store counters for optimized code in run-time (x64 only)")
 
-// When fuzzing and concurrent compilation is enabled, disable Turbofan
+// When fuzzing and concurrent compilation is enabled, disable Turbofan/Maglev
 // tracing flags since reading/printing heap state is not thread-safe and
 // leads to false positives on TSAN bots.
 // TODO(chromium:1205289): Teach relevant fuzzers to not pass TF tracing
@@ -1500,6 +1507,8 @@ DEFINE_DISABLE_FLAG_IMPLICATION(fuzzing_and_concurrent_recompilation,
 #endif
 DEFINE_DISABLE_FLAG_IMPLICATION(fuzzing_and_concurrent_recompilation,
                                 trace_turbo_stack_accesses)
+DEFINE_DISABLE_FLAG_IMPLICATION(fuzzing_and_concurrent_recompilation,
+                                trace_maglev)
 
 DEFINE_BOOL(turbo_verify, DEBUG_BOOL, "verify TurboFan graphs at each phase")
 DEFINE_STRING(turbo_verify_machine_graph, nullptr,
@@ -1789,6 +1798,10 @@ DEFINE_BOOL(turbolev, false,
 DEFINE_WEAK_IMPLICATION(array_destructure_bytecode, turbolev)
 DEFINE_NEG_IMPLICATION(turbofan && !turbolev, array_destructure_bytecode)
 
+DEFINE_BOOL(turbolev_regexp_quick_check, false,
+            "reject regexp mismatches with an inline quick check in front of "
+            "calls to the fast regexp builtins")
+
 DEFINE_DEVELOPER_FLAG(print_turbolev_frontend,
                       "print Turbolev frontend (Maglev graphs)")
 DEFINE_STRING(turbolev_phase_filter, "*",
@@ -1801,6 +1814,7 @@ DEFINE_EXPERIMENTAL_FEATURE(
     turbolev_future,
     "enable Turbolev features that we want to ship in the not-too-far future")
 DEFINE_IMPLICATION(turbolev_future, turbolev)
+DEFINE_WEAK_IMPLICATION(turbolev_future, turbolev_regexp_quick_check)
 DEFINE_NEG_IMPLICATION(turbofan && !turbolev, forin_enumerator_holder)
 
 #if TAGGED_SIZE_8_BYTES
@@ -2049,8 +2063,8 @@ DEFINE_DEVELOPER_FLAG(
     trace_wasm_offheap_memory,
     "print details of wasm off-heap memory when the memory measurement "
     "API is used")
-DEFINE_BOOL(
-    print_wasm_offheap_memory_size, false,
+DEFINE_DEVELOPER_FLAG(
+    print_wasm_offheap_memory_size,
     "print off-heap memory consumption per module and engine when they die")
 DEFINE_DEBUG_BOOL(trace_wasm_serialization, false,
                   "trace serialization/deserialization")
@@ -2143,11 +2157,11 @@ DEFINE_DEVELOPER_FLAG(
 // together with {liftoff} and {no_wasm_tier_up} to force some functions to be
 // compiled with TurboFan or for debug.
 DEFINE_INT(wasm_tier_mask_for_testing, 0,
-           "bitmask of declared(!) function indices to compile with TurboFan "
-           "instead of Liftoff")
+           "bitmask of defined (non-imported) function indices to compile with "
+           "TurboFan instead of Liftoff")
 DEFINE_INT(wasm_debug_mask_for_testing, 0,
-           "bitmask of declared(!) function indices to compile for debugging, "
-           "only applies if the tier is Liftoff")
+           "bitmask of defined (non-imported) function indices to compile for "
+           "debugging, only applies if the tier is Liftoff")
 DEFINE_UNSAFE_FLAG(wasm_pgo_to_file,
                    "experimental: dump Wasm PGO information to a local file")
 DEFINE_NEG_IMPLICATION(wasm_pgo_to_file, single_threaded)
@@ -2371,8 +2385,11 @@ DEFINE_IMPLICATION(wasm_jitless_if_available_for_testing, wasm_jitless)
 DEFINE_BOOL_READONLY(drumbrake_exnref, false,
                      "enable new exception-handling support in the Wasm "
                      "interpreter")
-DEFINE_BOOL(drumbrake_compact_bytecode, false,
-            "Compress the Wasm interpreter bytecode")
+
+// Disabled: pinned read-only so the compact bytecode encoding can never be
+// enabled, even via --drumbrake-compact-bytecode on the command line.
+DEFINE_BOOL_READONLY(drumbrake_compact_bytecode, false,
+                     "Compress the Wasm interpreter bytecode")
 DEFINE_DEVELOPER_FLAG(trace_drumbrake_compact_bytecode,
                       "Traces the Wasm interpreter compact bytecode")
 DEFINE_BOOL(drumbrake_fuzzer_timeout, false,
@@ -2533,9 +2550,8 @@ DEFINE_SIZE_T(
     "All three flags cannot be specified at the same time.")
 DEFINE_SIZE_T(initial_heap_size, 0, "initial size of the heap (in Mbytes)")
 DEFINE_SIZE_T(initial_old_space_size, 0, "initial old space size (in Mbytes)")
-DEFINE_SIZE_T(preconfigured_old_space_size, 32,
+DEFINE_SIZE_T(preconfigured_old_space_size, 0,
               "preconfigured old space size (in Mbytes)")
-DEFINE_WEAK_VALUE_IMPLICATION(future, preconfigured_old_space_size, size_t{32})
 DEFINE_BOOL(gc_global, false, "always perform global GCs")
 
 // TODO(12950): The next three flags only have an effect if
@@ -2819,6 +2835,8 @@ DEFINE_BOOL(shortcut_strings_with_stack, true,
 DEFINE_BOOL(stress_compaction, false,
             "Stress GC compaction to flush out bugs with moving objects")
 DEFINE_BOOL(resize_large_object, true, "Support resizing of large objects")
+DEFINE_BOOL(shrink_string_table, false,
+            "Shrink off-heap StringTable at Mark-Compact safepoint")
 DEFINE_BOOL(stress_compaction_random, false,
             "Stress GC compaction by selecting random percent of pages as "
             "evacuation candidates. Overrides stress_compaction.")
@@ -2920,16 +2938,6 @@ DEFINE_NEG_NEG_IMPLICATION(cppheap_incremental_marking,
 DEFINE_NEG_NEG_IMPLICATION(concurrent_marking, cppheap_concurrent_marking)
 DEFINE_WEAK_IMPLICATION(concurrent_marking, cppheap_concurrent_marking)
 
-DEFINE_BOOL(memory_balancer, false,
-            "use membalancer, "
-            "a new heap limit balancing algorithm")
-DEFINE_FLOAT(memory_balancer_c_value, 3e-10,
-             "c value for membalancer. "
-             "A special constant to balance between memory and space tradeoff. "
-             "The smaller the more memory it uses.")
-DEFINE_NEG_IMPLICATION(memory_balancer, memory_reducer)
-DEFINE_DEVELOPER_FLAG(trace_memory_balancer, "print memory balancer behavior.")
-
 // assembler-ia32.cc / assembler-arm.cc / assembler-arm64.cc / assembler-x64.cc
 #ifdef V8_ENABLE_DEBUG_CODE
 DEFINE_BOOL(debug_code, DEBUG_BOOL,
@@ -2952,9 +2960,10 @@ DEFINE_BOOL_READONLY(trap_on_abort, true, "")
 DEFINE_BOOL_READONLY(slow_debug_code, false, "")
 #endif
 #ifdef V8_CODE_COMMENTS
-DEFINE_BOOL(code_comments, false,
-            "emit comments in code disassembly; for more readable source "
-            "positions you should add --no-concurrent_recompilation")
+DEFINE_DEVELOPER_FLAG(
+    code_comments,
+    "emit comments in code disassembly; for more readable source "
+    "positions you should add --no-concurrent_recompilation")
 #else
 DEFINE_BOOL_READONLY(code_comments, false, "")
 #endif
@@ -2994,6 +3003,9 @@ DEFINE_IMPLICATION(enable_apx_f_ccmp, enable_apx_f)
 #ifdef V8_ENABLE_AVX10_1
 DEFINE_BOOL(enable_avx10_1, false,
             "enable use of AVX10.1 instructions if available")
+DEFINE_BOOL(enable_avx10_2, false,
+            "enable use of AVX10.2 instructions if available")
+DEFINE_IMPLICATION(enable_avx10_2, enable_avx10_1)
 #endif
 DEFINE_STRING(arm_arch, ARM_ARCH_DEFAULT,
               "generate instructions for the selected ARM architecture if "
@@ -3328,6 +3340,12 @@ DEFINE_INT(fast_properties_soft_limit, 12,
            "limits the number of properties that can be added to an object "
            "using keyed store before transitioning to dictionary mode")
 
+// runtime-literals.cc
+DEFINE_BOOL(fast_null_proto_literals, false,
+            "create object literals with __proto__: null and boilerplate "
+            "properties in fast mode instead of dictionary mode")
+DEFINE_WEAK_IMPLICATION(future, fast_null_proto_literals)
+
 DEFINE_BOOL(native_code_counters, DEBUG_BOOL,
             "generate extra code for manipulating stats counters")
 
@@ -3343,8 +3361,6 @@ DEFINE_BOOL_READONLY(sparkplug_inline_smi, false,
 DEFINE_IMPLICATION(sparkplug_plus, short_builtin_calls)
 
 DEFINE_BOOL(super_ic, true, "use an IC for super property loads")
-
-DEFINE_EXPERIMENTAL_FEATURE(mega_dom_ic, "use MegaDOM IC state for API objects")
 
 DEFINE_UINT(homomorphic_ic_count, 8, "local cache size in homomorphic ICs")
 DEFINE_REQUIREMENT(base::bits::IsPowerOfTwo(homomorphic_ic_count.value()))
@@ -3499,6 +3515,10 @@ DEFINE_BOOL(regexp_masked_dispatch, true,
             "value")
 DEFINE_BOOL(regexp_quick_check, true,
             "generate quickcheck code when optimizing")
+DEFINE_BOOL(regexp_static_frequencies, false,
+            "tune Boyer-Moore lookahead with a static character frequency "
+            "table instead of sampling the first subject string, so that "
+            "compiled code does not depend on the subject")
 DEFINE_BOOL(regexp_interpret_all, false, "interpret all regexp code")
 #ifdef V8_TARGET_BIG_ENDIAN
 #define REGEXP_PEEPHOLE_OPTIMIZATION_BOOL false
@@ -4389,6 +4409,10 @@ DISALLOW_UNSAFE_FLAG(vtune_prof_annotate_wasm)
 // Known-broken features/configuration.
 DISALLOW_UNSAFE_FLAG(array_destructure_bytecode)
 DISALLOW_UNSAFE_FLAG(turboshaft_random_rescheduling)
+// https://crbug.com/371061101
+DISALLOW_UNSAFE_FLAG(parallel_compile_tasks_for_eager_toplevel)
+DISALLOW_UNSAFE_FLAG(parallel_compile_tasks_for_lazy)
+DISALLOW_UNSAFE_FLAG(lazy_compile_dispatcher)
 // Disabled-by-default misc. "unsafe" flags that should not be enabled.
 DISALLOW_UNSAFE_FLAG(abort_on_bad_builtin_profile_data)
 DISALLOW_UNSAFE_FLAG(abort_on_uncaught_exception)

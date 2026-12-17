@@ -360,8 +360,12 @@ WTI_PROTECTED_POINTER_ACCESSORS(data_segments,
                                 kProtectedDataSegmentsOffset)
 WTI_TAGGED_ACCESSORS(element_segments, Tagged<FixedArray>,
                      kElementSegmentsOffset)
-PRIMITIVE_ACCESSORS(WasmTrustedInstanceData, break_on_entry, uint8_t,
-                    kBreakOnEntryOffset)
+bool WasmTrustedInstanceData::break_on_entry() const {
+  return RELAXED_READ_UINT8_FIELD(this, kBreakOnEntryOffset) != 0;
+}
+void WasmTrustedInstanceData::set_break_on_entry(bool value) {
+  RELAXED_WRITE_UINT8_FIELD(this, kBreakOnEntryOffset, value ? 1 : 0);
+}
 
 WTI_OPTIONAL_TAGGED_ACCESSORS(instance_object, Tagged<WasmInstanceObject>,
                               kInstanceObjectOffset)
@@ -846,18 +850,11 @@ void WasmFunctionData::set_js_promise_flags(int value) {
 // WasmExportedFunctionData
 Tagged<WasmTrustedInstanceData> WasmExportedFunctionData::instance_data()
     const {
-  DCHECK(has_instance_data());
   return protected_instance_data_.load();
 }
 void WasmExportedFunctionData::set_instance_data(
     Tagged<WasmTrustedInstanceData> value, WriteBarrierMode mode) {
   protected_instance_data_.store(this, value, mode);
-}
-bool WasmExportedFunctionData::has_instance_data() const {
-  return !protected_instance_data_.load().is_null();
-}
-void WasmExportedFunctionData::clear_instance_data() {
-  protected_instance_data_.store(this, {}, SKIP_WRITE_BARRIER);
 }
 
 Tagged<Code> WasmExportedFunctionData::c_wrapper_code(
@@ -1303,13 +1300,6 @@ Address WasmStruct::RawFieldAddress(int raw_offset) {
 // TODO(jkummerow): Stop shadowing {HeapObject::RawField} maybe?
 ObjectSlot WasmStruct::RawField(int raw_offset) {
   return ObjectSlot(RawFieldAddress(raw_offset));
-}
-
-void WasmStruct::SetTaggedFieldValue(int raw_offset, Tagged<Object> value,
-                                     WriteBarrierMode mode) {
-  int offset = WasmStruct::kHeaderSize + raw_offset;
-  TaggedField<Object>::store(Tagged<WasmStruct>(this), offset, value);
-  CONDITIONAL_WRITE_BARRIER(Tagged<HeapObject>(this), offset, value, mode);
 }
 
 Tagged<Map> WasmStruct::described_rtt() const {

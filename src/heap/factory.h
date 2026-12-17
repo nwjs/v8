@@ -43,7 +43,6 @@ class DebugScriptScopeInfo;
 class DeoptimizationData;
 class DeoptimizationLiteralArray;
 class DictionaryTemplateInfo;
-class EmbedderDataArray;
 class EnumCache;
 class ErrorStackData;
 class Expression;
@@ -100,7 +99,7 @@ struct WasmElemSegment;
 class WasmWrapperHandle;
 class WasmValue;
 enum class OnResume : int;
-enum Suspend : int;
+enum Suspend : uint8_t;
 enum Promise : int;
 struct CanonicalTypeIndex;
 class CanonicalValueType;
@@ -184,9 +183,6 @@ class V8_EXPORT_PRIVATE Factory : public FactoryBase<Factory> {
       DirectHandle<SharedFunctionInfo> shared,
       DirectHandle<ClosureFeedbackCellArray> closure_feedback_cell_array,
       DirectHandle<FeedbackCell> parent_feedback_cell);
-
-  // Allocates a clean embedder data array with given capacity.
-  DirectHandle<EmbedderDataArray> NewEmbedderDataArray(int length);
 
   Handle<TurboshaftWord32RangeType> NewTurboshaftWord32RangeType(
       uint32_t from, uint32_t to, AllocationType allocation);
@@ -789,6 +785,20 @@ class V8_EXPORT_PRIVATE Factory : public FactoryBase<Factory> {
       DirectHandle<JSPrototype> prototype, DirectHandle<HeapObject> properties,
       DirectHandle<FixedArrayBase> elements);
 
+  // Allocates a new context with the given map and size, sets its length to
+  // |variadic_part_length| and fills all slots after the header with undefined.
+  // The caller is responsible for initializing the context slots (scope info,
+  // previous context, etc.); prefer the New*Context methods where possible.
+  Tagged<Context> NewRawContext(DirectHandle<Map> map, int size,
+                                int variadic_part_length,
+                                AllocationType allocation);
+
+  // Allocates a partially initialized JSObject during deoptimizer Pass-1
+  // materialization. The object is allocated directly with its final Map and
+  // size, with GC-safe placeholder slot values that are overwritten in Pass 2.
+  Handle<JSObject> NewJSObjectForDeopt(DirectHandle<Map> map,
+                                       AllocationType allocation);
+
   // Create a JSArray with a specified length and elements initialized
   // according to the specified mode.
   Handle<JSArray> NewJSArray(
@@ -964,6 +974,10 @@ class V8_EXPORT_PRIVATE Factory : public FactoryBase<Factory> {
                                        size_t byte_offset, size_t length,
                                        bool is_length_tracking = false);
 
+  MaybeHandle<JSTypedArray> NewJSTypedArrayWithData(ExternalArrayType type,
+                                                    const uint8_t* data,
+                                                    size_t length);
+
   Handle<JSDataViewOrRabGsabDataView> NewJSDataViewOrRabGsabDataView(
       DirectHandle<JSArrayBuffer> buffer, size_t byte_offset,
       size_t byte_length, bool is_length_tracking = false);
@@ -1058,23 +1072,6 @@ class V8_EXPORT_PRIVATE Factory : public FactoryBase<Factory> {
                     base::VectorOf<DirectHandle<Object>>({args...}));
   }
 
-  // https://tc39.es/proposal-shadowrealm/#sec-create-type-error-copy
-  DirectHandle<JSObject> ShadowRealmNewTypeErrorCopy(
-      DirectHandle<Object> original, MessageTemplate template_index,
-      base::Vector<const DirectHandle<Object>> args);
-
-  template <typename... Args>
-  DirectHandle<JSObject> ShadowRealmNewTypeErrorCopy(
-      DirectHandle<Object> original, MessageTemplate template_index,
-      Args... args)
-    requires(
-        std::conjunction_v<std::is_convertible<Args, DirectHandle<Object>>...>)
-  {
-    return ShadowRealmNewTypeErrorCopy(
-        original, template_index,
-        base::VectorOf<DirectHandle<Object>>({args...}));
-  }
-
 #define DECLARE_ERROR(NAME)                                                  \
   Handle<JSObject> New##NAME(MessageTemplate template_index,                 \
                              base::Vector<const DirectHandle<Object>> args); \
@@ -1148,8 +1145,6 @@ class V8_EXPORT_PRIVATE Factory : public FactoryBase<Factory> {
   Handle<LoadHandler> NewLoadHandler(
       int data_count, AllocationType allocation = AllocationType::kOld);
   Handle<StoreHandler> NewStoreHandler(int data_count);
-  DirectHandle<MegaDomHandler> NewMegaDomHandler(
-      MaybeObjectDirectHandle accessor, MaybeObjectDirectHandle context);
 
   // Creates a new FixedArray that holds the data associated with the
   // atom regexp and stores it in the regexp.
@@ -1440,13 +1435,6 @@ class V8_EXPORT_PRIVATE Factory : public FactoryBase<Factory> {
 
   Tagged<Symbol> NewSymbolInternal(
       PrivateSymbolKind kind, AllocationType allocation = AllocationType::kOld);
-
-  // Allocates new context with given map, sets length and initializes the
-  // after-header part with uninitialized values and leaves the context header
-  // uninitialized.
-  Tagged<Context> NewContextInternal(DirectHandle<Map> map, int size,
-                                     int variadic_part_length,
-                                     AllocationType allocation);
 
   template <typename T>
   Handle<T> AllocateSmallOrderedHashTable(DirectHandle<Map> map, int capacity,

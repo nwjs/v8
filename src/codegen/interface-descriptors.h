@@ -715,12 +715,11 @@ constexpr EmptyDoubleRegisterArray DoubleRegisterArray() { return {}; }
   static constexpr int kReturnCount = 1;                    \
   enum ParameterIndices {                                   \
     __dummy = -1, /* to be able to pass zero arguments */   \
-    ##__VA_ARGS__,                                          \
-                                                            \
-    kParameterCount                                         \
+    __VA_OPT__(__VA_ARGS__, ) kParameterCount               \
   };
 
-#define DEFINE_PARAMETERS(...) DEFINE_RESULT_AND_PARAMETERS(1, ##__VA_ARGS__)
+#define DEFINE_PARAMETERS(...) \
+  DEFINE_RESULT_AND_PARAMETERS(1 __VA_OPT__(, __VA_ARGS__))
 
 #define DEFINE_PARAMETERS_NO_CONTEXT(...) \
   DEFINE_PARAMETERS(__VA_ARGS__)          \
@@ -752,9 +751,9 @@ constexpr EmptyDoubleRegisterArray DoubleRegisterArray() { return {}; }
     data->InitializeTypes(kMachineTypes, arraysize(kMachineTypes));           \
   }
 
-#define DEFINE_PARAMETER_TYPES(...)                                        \
-  DEFINE_RESULT_AND_PARAMETER_TYPES(MachineType::AnyTagged() /* result */, \
-                                    ##__VA_ARGS__)
+#define DEFINE_PARAMETER_TYPES(...)                                       \
+  DEFINE_RESULT_AND_PARAMETER_TYPES(MachineType::AnyTagged() /* result */ \
+                                    __VA_OPT__(, __VA_ARGS__))
 
 // When the extra arguments described here are located in the stack, they are
 // just above the return address in the frame (first arguments).
@@ -767,8 +766,7 @@ constexpr EmptyDoubleRegisterArray DoubleRegisterArray() { return {}; }
     kTarget,                                                \
     kNewTarget,                                             \
     kActualArgumentsCount,                                  \
-    ##__VA_ARGS__,                                          \
-    kParameterCount,                                        \
+    __VA_OPT__(__VA_ARGS__, ) kParameterCount,              \
     kContext = kParameterCount /* implicit parameter */     \
   };
 
@@ -782,15 +780,14 @@ constexpr EmptyDoubleRegisterArray DoubleRegisterArray() { return {}; }
     kTarget,                                                \
     kNewTarget,                                             \
     kActualArgumentsCount,                                  \
-    ##__VA_ARGS__,                                          \
-    kParameterCount,                                        \
+    __VA_OPT__(__VA_ARGS__, ) kParameterCount,              \
   };
 
 #define DEFINE_JS_PARAMETER_TYPES(...)                                         \
   DEFINE_PARAMETER_TYPES(MachineType::AnyTagged(), /* kTarget */               \
                          MachineType::AnyTagged(), /* kNewTarget */            \
-                         MachineType::Int32(),     /* kActualArgumentsCount */ \
-                         ##__VA_ARGS__)
+                         MachineType::Int32()      /* kActualArgumentsCount */ \
+                         __VA_OPT__(, __VA_ARGS__))
 
 // Code/Builtins using this descriptor are referenced from inside the sandbox
 // through a code pointer and must therefore be exposed via the code pointer
@@ -981,13 +978,12 @@ class WasmFXSuspendDescriptor final
     : public StaticCallInterfaceDescriptor<WasmFXSuspendDescriptor> {
   INTERNAL_DESCRIPTOR()
   SANDBOXING_MODE(kSandboxed)
-  DEFINE_RESULT_AND_PARAMETERS(1, kTag, kContinuation, kArgBuffer, kSig)
+  DEFINE_RESULT_AND_PARAMETERS(1, kTag, kContinuation, kArgBuffer)
   DEFINE_RESULT_AND_PARAMETER_TYPES(
       MachineType::IntPtr(),         // Result: arg buffer
       MachineType::TaggedPointer(),  // Param 0: tag.
       MachineType::TaggedPointer(),  // Param 1: continuation.
-      MachineType::IntPtr(),         // Param 2: arg buffer.
-      MachineType::Int32())          // Param 3: canonical sig index.
+      MachineType::IntPtr())         // Param 2: arg buffer.
   DECLARE_DESCRIPTOR(WasmFXSuspendDescriptor)
 
   static constexpr bool kNoStackScan = true;
@@ -2529,12 +2525,14 @@ class CallApiGetterDescriptor
   SANDBOXING_MODE(kSandboxed)
 
   static constexpr auto kStackArgumentOrder = StackArgumentOrder::kLowToHigh;
-  // On arm64 both parameters are passed on the stack to keep it aligned.
-  // We keep passing the callback value in register on non-arm64 architectures
-  // because we need to load the C++ function pointer from it.
+  // On arm64 (and x64 with V8_X64_16BYTE_STACK_ALIGNMENT_BOOL) both callback
+  // and holder are passed on the stack so the stack parameter count is even
+  // and needs no alignment padding. Elsewhere we keep passing the callback
+  // value in a register because we need to load the C++ function pointer from
+  // it.
   //
-  //                               |  Non-arm64   |    arm64
-  //                               +--------------+--------------
+  //                               |  Default     | arm64 / x64 16B
+  //                               +--------------+-----------------
   DEFINE_PARAMETERS(kName,      // |  reg         |    reg
                     kCallback,  // |  reg         |    sp[0]
                     kHolder)    // |  sp[0]       |    sp[1]
@@ -2545,7 +2543,7 @@ class CallApiGetterDescriptor
   DECLARE_DESCRIPTOR(CallApiGetterDescriptor)
 
   static constexpr inline Register NameRegister();
-#if !V8_TARGET_ARCH_ARM64
+#if !V8_TARGET_ARCH_ARM64 && !V8_X64_16BYTE_STACK_ALIGNMENT_BOOL
   static constexpr inline Register CallbackRegister();
 #endif
 
@@ -2559,13 +2557,14 @@ class CallApiSetterDescriptor
   SANDBOXING_MODE(kSandboxed)
 
   static constexpr auto kStackArgumentOrder = StackArgumentOrder::kLowToHigh;
-  // On arm64 both callback and holder parameters are passed on the stack to
-  // keep it aligned. We keep passing the callback value in register on
-  // non-arm64 architectures because we need to load the C++ function pointer
-  // from it.
+  // On arm64 (and x64 with V8_X64_16BYTE_STACK_ALIGNMENT_BOOL) both callback
+  // and holder are passed on the stack so the stack parameter count is even
+  // and needs no alignment padding. Elsewhere we keep passing the callback
+  // value in a register because we need to load the C++ function pointer from
+  // it.
   //
-  //                                         |  Non-arm64   |    arm64
-  //                                         +--------------+--------------
+  //                                         |  Default     | arm64 / x64 16B
+  //                                         +--------------+-----------------
   DEFINE_PARAMETERS(kName,                // |  reg         |    reg
                     kCallback,            // |  reg         |    sp[0]
                     kHolder,              // |  sp[0]       |    sp[1]
@@ -2580,7 +2579,7 @@ class CallApiSetterDescriptor
   DECLARE_DESCRIPTOR(CallApiSetterDescriptor)
 
   static constexpr inline Register NameRegister();
-#if !V8_TARGET_ARCH_ARM64
+#if !V8_TARGET_ARCH_ARM64 && !V8_X64_16BYTE_STACK_ALIGNMENT_BOOL
   static constexpr inline Register CallbackRegister();
 #endif
 
@@ -2634,13 +2633,11 @@ class BaselineLeaveFrameDescriptor
  public:
   INTERNAL_DESCRIPTOR()
   SANDBOXING_MODE(kSandboxed)
-  DEFINE_PARAMETERS_NO_CONTEXT(kParamsSize, kWeight)
-  DEFINE_PARAMETER_TYPES(MachineType::Int32(),  // kParamsSize
-                         MachineType::Int32())  // kWeight
+  DEFINE_PARAMETERS_NO_CONTEXT(kParamsSize)
+  DEFINE_PARAMETER_TYPES(MachineType::Int32())  // kParamsSize
   DECLARE_DESCRIPTOR(BaselineLeaveFrameDescriptor)
 
   static constexpr inline Register ParamsSizeRegister();
-  static constexpr inline Register WeightRegister();
 
   static constexpr inline auto registers();
 };
@@ -2650,14 +2647,13 @@ class OnStackReplacementDescriptor
  public:
   INTERNAL_DESCRIPTOR()
   SANDBOXING_MODE(kSandboxed)
-  DEFINE_PARAMETERS(kMaybeTargetCode, kExpectedParameterCount)
-  DEFINE_PARAMETER_TYPES(
-      MachineType::AnyTagged(),     // kMaybeTargetCode
-      MachineType::TaggedSigned())  // kExpectedParameterCount
+  DEFINE_PARAMETERS(kMaybeTargetCode, kExpectedOsrOffset)
+  DEFINE_PARAMETER_TYPES(MachineType::AnyTagged(),     // kMaybeTargetCode
+                         MachineType::TaggedSigned())  // kExpectedOsrOffset
   DECLARE_DESCRIPTOR(OnStackReplacementDescriptor)
 
   static constexpr inline Register MaybeTargetCodeRegister();
-  static constexpr inline Register ExpectedParameterCountRegister();
+  static constexpr inline Register ExpectedOsrOffsetRegister();
 
   static constexpr inline auto registers();
 };

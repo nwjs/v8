@@ -137,29 +137,62 @@ void CreateMapForType(Isolate* isolate, const WasmModule* module,
 
 namespace {
 
+bool IsStringRef(wasm::CanonicalValueType type) {
+  // We could use {type == kWasmStringRef} for simplicity, but that would
+  // reject non-nullable types.
+  return type.is_abstract_ref() && !type.is_shared() &&
+         type.generic_kind() == GenericKind::kString;
+}
+
+bool IsExternRef(wasm::CanonicalValueType type) {
+  // We could use {type == kWasmExternRef} for simplicity, but that would
+  // reject non-nullable types.
+  return type.is_abstract_ref() && !type.is_shared() &&
+         type.generic_kind() == GenericKind::kExtern;
+}
+
+bool IsStringOrExternRef(wasm::CanonicalValueType type) {
+  return IsStringRef(type) || IsExternRef(type);
+}
+
 #ifdef V8_ENABLE_TURBOFAN
 bool CompareWithNormalizedCType(const CTypeInfo& info,
                                 CanonicalValueType expected,
                                 CFunctionInfo::Int64Representation int64_rep) {
-  MachineType t = MachineType::TypeForCType(info);
-  // Wasm representation of bool is i32 instead of i1.
-  if (t.semantic() == MachineSemantic::kBool) {
-    return expected == kWasmI32;
+  switch (info.GetType()) {
+    case CTypeInfo::Type::kVoid:
+      return false;
+    case CTypeInfo::Type::kBool:
+      // Wasm representation of bool is i32 instead of i1.
+      return expected == kWasmI32;
+    case CTypeInfo::Type::kInt32:
+    case CTypeInfo::Type::kUint32:
+      return expected == kWasmI32;
+    case CTypeInfo::Type::kInt64:
+    case CTypeInfo::Type::kUint64:
+      if (int64_rep == CFunctionInfo::Int64Representation::kBigInt) {
+        return expected == kWasmI64;
+      }
+      DCHECK_EQ(int64_rep, CFunctionInfo::Int64Representation::kNumber);
+      return expected == kWasmI32 || expected == kWasmF32 ||
+             expected == kWasmF64;
+    case CTypeInfo::Type::kFloat32:
+      return expected == kWasmF32;
+    case CTypeInfo::Type::kFloat64:
+      return expected == kWasmF64;
+    case CTypeInfo::Type::kV8Value:
+      // Only unshared externref is guaranteed to hold a valid JS value (never
+      // WasmNull or internal Wasm objects like WasmFuncRef/WasmCustomMap).
+      return IsExternRef(expected);
+    case CTypeInfo::Type::kUint8:
+    case CTypeInfo::Type::kPointer:
+    case CTypeInfo::Type::kSeqOneByteString:
+    case CTypeInfo::Type::kApiObject:
+    case CTypeInfo::Type::kAny:
+      // Not supported in WebAssembly fast API calls.
+      return false;
   }
-  if (info.GetType() == CTypeInfo::Type::kSeqOneByteString) {
-    // WebAssembly does not support one byte strings in fast API calls as
-    // runtime type checks are not supported so far.
-    return false;
-  }
-
-  if (t == MachineType::Int64() || t == MachineType::Uint64()) {
-    if (int64_rep == CFunctionInfo::Int64Representation::kBigInt) {
-      return expected == kWasmI64;
-    }
-    DCHECK_EQ(int64_rep, CFunctionInfo::Int64Representation::kNumber);
-    return expected == kWasmI32 || expected == kWasmF32 || expected == kWasmF64;
-  }
-  return t.representation() == expected.machine_representation();
+  UNREACHABLE();
 }
 #endif
 
@@ -167,8 +200,23 @@ enum class ReceiverKind { kFirstParamIsReceiver, kAnyReceiver };
 
 #ifdef V8_ENABLE_TURBOFAN
 bool IsFastCallSupportedSignature(const v8::CFunctionInfo* sig) {
-  if (sig->ReturnInfo().GetType() == CTypeInfo::Type::kPointer) {
-    return false;
+  switch (sig->ReturnInfo().GetType()) {
+    case CTypeInfo::Type::kVoid:
+    case CTypeInfo::Type::kBool:
+    case CTypeInfo::Type::kInt32:
+    case CTypeInfo::Type::kUint32:
+    case CTypeInfo::Type::kInt64:
+    case CTypeInfo::Type::kUint64:
+    case CTypeInfo::Type::kFloat32:
+    case CTypeInfo::Type::kFloat64:
+      break;
+    case CTypeInfo::Type::kUint8:
+    case CTypeInfo::Type::kPointer:
+    case CTypeInfo::Type::kV8Value:
+    case CTypeInfo::Type::kSeqOneByteString:
+    case CTypeInfo::Type::kApiObject:
+    case CTypeInfo::Type::kAny:
+      return false;
   }
   for (unsigned int i = 0; i < sig->ArgumentCount(); ++i) {
     // In WebAssembly, we don't support any flags on arguments.
@@ -267,9 +315,9 @@ std::optional<CFunctionWithSignature> FindSupportedWasmFastApiFunction(
             c_func_id, "at least one parameter is needed as the receiver");
         continue;
       }
-      if (!expected_sig->GetParam(0).is_ref()) {
+      if (!IsExternRef(expected_sig->GetParam(0))) {
         log_imported_function_mismatch(c_func_id,
-                                       "the receiver has to be a reference");
+                                       "the receiver has to be an externref");
         continue;
       }
     }
@@ -353,24 +401,6 @@ bool ResolveBoundJSFastApiFunction(const wasm::CanonicalSig* expected_sig,
              /*only_first_allowed=*/true) != std::nullopt;
 }
 
-bool IsStringRef(wasm::CanonicalValueType type) {
-  // We could use {type == kWasmStringRef} for simplicity, but that would
-  // reject non-nullable types.
-  return type.is_abstract_ref() && !type.is_shared() &&
-         type.generic_kind() == GenericKind::kString;
-}
-
-bool IsExternRef(wasm::CanonicalValueType type) {
-  // We could use {type == kWasmExternRef} for simplicity, but that would
-  // reject non-nullable types.
-  return type.is_abstract_ref() && !type.is_shared() &&
-         type.generic_kind() == GenericKind::kExtern;
-}
-
-bool IsStringOrExternRef(wasm::CanonicalValueType type) {
-  return IsStringRef(type) || IsExternRef(type);
-}
-
 bool IsDataViewGetterSig(const wasm::CanonicalSig* sig,
                          wasm::CanonicalValueType return_type) {
   return sig->parameter_count() == 3 && sig->return_count() == 1 &&
@@ -417,7 +447,14 @@ WellKnownImport CheckForWellKnownImport(
   if (trusted_instance_data.is_null()) return kGeneric;
   // Check for plain JS functions.
   if (IsJSFunction(*callable)) {
-    Tagged<SharedFunctionInfo> sfi = Cast<JSFunction>(*callable)->shared();
+    Tagged<JSFunction> func = Cast<JSFunction>(*callable);
+    if (func->native_context() != trusted_instance_data->native_context()) {
+      // Inlined well-known imports execute and throw errors in the Wasm
+      // instance's native context, so do not inline functions from other
+      // realms.
+      return kGeneric;
+    }
+    Tagged<SharedFunctionInfo> sfi = func->shared();
     if (!sfi->HasBuiltinId()) return kGeneric;
     // This needs to be a separate switch because it allows other cases than
     // the one below. Merging them would be invalid, because we would then
@@ -483,7 +520,14 @@ WellKnownImport CheckForWellKnownImport(
   // we have special-cased support.
   Tagged<Object> bound_this = bound->bound_this();
   if (!IsJSFunction(bound_this)) return kGeneric;
-  sfi = Cast<JSFunction>(bound_this)->shared();
+  Tagged<JSFunction> bound_this_func = Cast<JSFunction>(bound_this);
+  if (bound_this_func->native_context() !=
+      trusted_instance_data->native_context()) {
+    // Inlined well-known imports execute and throw errors in the Wasm
+    // instance's native context, so do not inline functions from other realms.
+    return kGeneric;
+  }
+  sfi = bound_this_func->shared();
   Isolate* isolate = Isolate::Current();
   if (v8_flags.wasm_fast_api && sfi->IsApiFunction()) {
     Tagged<FunctionTemplateInfo> api_func_data = sfi->api_func_data();
@@ -715,10 +759,14 @@ WellKnownImport CheckForWellKnownImport(
 ResolvedWasmImport::ResolvedWasmImport(
     DirectHandle<WasmTrustedInstanceData> trusted_instance_data, int func_index,
     DirectHandle<JSReceiver> callable, wasm::CanonicalValueType expected_type,
-    const wasm::CanonicalSig* expected_sig, WellKnownImport preknown_import) {
+    const wasm::CanonicalSig* expected_sig, WellKnownImport preknown_import)
+    : expected_arity_(static_cast<uint16_t>(expected_sig->parameter_count())) {
+  static_assert(wasm::kV8MaxWasmFunctionParams <= kMaxUInt16);
   SetCallable(Isolate::Current(), callable);
   kind_ = ComputeKind(trusted_instance_data, func_index, expected_type,
                       expected_sig, preknown_import);
+  DCHECK_IMPLIES(!IsJSFunctionKind(kind_),
+                 expected_arity_ == expected_sig->parameter_count());
   // When the import is a WasmSuspendingObject, the inner callable should be a
   // JS callable, which is checked by the constructor. But it can be corrupted
   // later and replaced with a wasm function. This leads to an invalid state
@@ -764,10 +812,14 @@ ImportCallKind ResolvedWasmImport::ComputeKind(
   if (IsCompileTimeImport(preknown_import)) {
     well_known_status_ = preknown_import;
     DCHECK(IsJSFunction(*callable_));
-    DCHECK_EQ(Cast<JSFunction>(*callable_)
-                  ->shared()
-                  ->internal_formal_parameter_count_without_receiver(),
+#ifdef DEBUG
+    Tagged<SharedFunctionInfo> shared = Cast<JSFunction>(*callable_)->shared();
+    // Tier-up re-resolves without {preknown_import} and must reach the same
+    // arity and kind below.
+    DCHECK_EQ(shared->internal_formal_parameter_count_without_receiver(),
               expected_sig->parameter_count());
+    DCHECK(is_strict(shared->language_mode()) || shared->native());
+#endif
     if (preknown_import == WellKnownImport::kConfigureAllPrototypes) {
       // Note: this relies on no other WKI storing the same Smi in the
       // FixedArray. If that ever becomes a problem, we could switch to some
@@ -777,9 +829,15 @@ ImportCallKind ResolvedWasmImport::ComputeKind(
           func_index, Smi::FromInt(static_cast<int>(
                           WellKnownImport::kConfigureAllPrototypes)));
     }
-    return ImportCallKind::kJSFunction;
+    return ImportCallKind::kJSFunctionUndefinedReceiver;
   }
   Isolate* isolate = Isolate::Current();
+  // {isolate->raw_native_context()} is the importing realm (entered by both
+  // instantiation and Runtime_TierUpWasmToJSWrapper).
+  DCHECK(!isolate->context().is_null());
+  DCHECK_IMPLIES(
+      !trusted_instance_data.is_null(),
+      trusted_instance_data->native_context() == isolate->raw_native_context());
   if (IsWasmSuspendingObject(*callable_)) {
     suspend_ = kSuspend;
     callable_ =
@@ -840,7 +898,7 @@ ImportCallKind ResolvedWasmImport::ComputeKind(
   if (well_known_status_ == WellKnownImport::kLinkError) {
     return ImportCallKind::kLinkError;
   }
-  // TODO(jkummerow): It would be nice to return {kJSFunction} here
+  // TODO(jkummerow): It would be nice to return a JSFunction kind here
   // whenever {well_known_status_ != kGeneric}, so that the generic wrapper
   // can be used instead of a compiled wrapper; but that requires adding
   // support for calling bound functions to the generic wrapper first.
@@ -854,7 +912,16 @@ ImportCallKind ResolvedWasmImport::ComputeKind(
       return ImportCallKind::kUseCallBuiltin;
     }
 
-    return ImportCallKind::kJSFunction;
+    expected_arity_ =
+        shared->internal_formal_parameter_count_without_receiver();
+
+    if (is_strict(shared->language_mode()) || shared->native()) {
+      return ImportCallKind::kJSFunctionUndefinedReceiver;
+    }
+    if (function->native_context() == isolate->raw_native_context()) {
+      return ImportCallKind::kJSFunctionSameRealmReceiver;
+    }
+    return ImportCallKind::kJSFunctionCrossRealmReceiver;
   }
   // Unknown case. Use the call builtin.
   return ImportCallKind::kUseCallBuiltin;
@@ -1046,7 +1113,7 @@ MaybeDirectHandle<WasmInstanceObject> InstantiateToInstanceObject(
     CppGCManaged<NativeModule>::Ptr native_module =
         module_object->native_module();
     if (v8_flags.wasm_pgo_to_file && native_module->ShouldPgoDataBeWritten() &&
-        native_module->module()->num_declared_functions > 0) {
+        native_module->module()->num_defined_functions > 0) {
       WriteOutPGOTask::Schedule(std::move(native_module).as_shared_ptr());
     }
     if (builder.ExecuteStartFunction()) {
@@ -1286,7 +1353,7 @@ Maybe<bool> InstanceBuilder::Build_Phase1(
   // Allocate the array that will hold type feedback vectors.
   //--------------------------------------------------------------------------
   if (v8_flags.wasm_inlining) {
-    int num_functions = static_cast<int>(module_->num_declared_functions);
+    int num_functions = static_cast<int>(module_->num_defined_functions);
     // Zero-fill the array so we can do a quick Smi-check to test if a given
     // slot was initialized.
     DirectHandle<FixedArray> vectors =
@@ -1832,7 +1899,9 @@ bool InstanceBuilder::ProcessImportedFunction(int import_index,
 #endif
     }
     case ImportCallKind::kRuntimeTypeError:
-    case ImportCallKind::kJSFunction:
+    case ImportCallKind::kJSFunctionUndefinedReceiver:
+    case ImportCallKind::kJSFunctionSameRealmReceiver:
+    case ImportCallKind::kJSFunctionCrossRealmReceiver:
     case ImportCallKind::kUseCallBuiltin:
     case ImportCallKind::kWasmToCapi:
       // These cases are handled below.
@@ -1845,16 +1914,10 @@ bool InstanceBuilder::ProcessImportedFunction(int import_index,
     return true;
   }
 
-  int expected_arity = static_cast<int>(expected_sig->parameter_count());
-  if (kind == ImportCallKind::kJSFunction) {
-    auto function = Cast<JSFunction>(callable);
-    Tagged<SharedFunctionInfo> shared = function->shared();
-    expected_arity = shared->internal_formal_parameter_count_without_receiver();
-  }
-
   WasmImportWrapperCache* cache = GetWasmImportWrapperCache();
   std::shared_ptr<wasm::WasmWrapperHandle> wrapper_handle = cache->Get(
-      isolate_, {kind, expected_sig, expected_arity, resolved.suspend()});
+      isolate_,
+      {kind, expected_sig, resolved.expected_arity(), resolved.suspend()});
 
   imported_entry.SetWasmToWrapper(isolate_, callable, std::move(wrapper_handle),
                                   resolved.suspend(), expected_sig);

@@ -499,6 +499,7 @@ constexpr int kGearboxGenericBuiltinIdOffset = -2;
   TFH(KeyedStoreIC_Megamorphic, StoreWithVector)                               \
   TFH(DefineKeyedOwnIC_Megamorphic, StoreNoFeedback)                           \
   TFH(LoadGlobalIC_NoFeedback, LoadGlobalNoFeedback)                           \
+  TFH(LoadIC_FunctionName, LoadWithVector)                                     \
   TFH(LoadIC_FunctionPrototype, LoadWithVector)                                \
   TFH(LoadIC_StringLength, LoadWithVector)                                     \
   TFH(LoadIC_StringWrapperLength, LoadWithVector)                              \
@@ -957,6 +958,7 @@ constexpr int kGearboxGenericBuiltinIdOffset = -2;
   /* Map */                                                                    \
   TFS(FindOrderedHashMapEntry, NeedsContext{true}, kTable, kKey)               \
   TFJ(MapConstructor, kDontAdaptArgumentsSentinel)                             \
+  TFS(MapSet, NeedsContext{true}, kCollection, kKey, kValue)                   \
   TFJ(MapPrototypeSet, kJSArgcReceiverSlots + 2, kReceiver, kKey, kValue)      \
   TFJ(MapPrototypeDelete, kJSArgcReceiverSlots + 1, kReceiver, kKey)           \
   TFJ(MapPrototypeGet, kJSArgcReceiverSlots + 1, kReceiver, kKey)              \
@@ -1201,6 +1203,7 @@ constexpr int kGearboxGenericBuiltinIdOffset = -2;
   /* Set */                                                                    \
   TFS(FindOrderedHashSetEntry, NeedsContext{true}, kTable, kKey)               \
   TFJ(SetConstructor, kDontAdaptArgumentsSentinel)                             \
+  TFS(SetAdd, NeedsContext{true}, kCollection, kKey)                           \
   TFJ(SetPrototypeHas, kJSArgcReceiverSlots + 1, kReceiver, kKey)              \
   TFJ(SetPrototypeAdd, kJSArgcReceiverSlots + 1, kReceiver, kKey)              \
   TFJ(SetPrototypeDelete, kJSArgcReceiverSlots + 1, kReceiver, kKey)           \

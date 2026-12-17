@@ -34,6 +34,7 @@
 #include "src/heap/heap-inl.h"
 #include "src/heap/local-factory-inl.h"
 #include "src/heap/read-only-heap.h"
+#include "src/interpreter/bytecode-array-iterator.h"
 #include "src/logging/counters.h"
 #include "src/logging/log.h"
 #include "src/objects/allocation-site-inl.h"
@@ -47,7 +48,6 @@
 #include "src/objects/debug-objects-inl.h"
 #include "src/objects/dictionary.h"
 #include "src/objects/elements.h"
-#include "src/objects/embedder-data-array-inl.h"
 #include "src/objects/field-index-inl.h"
 #include "src/objects/field-index.h"
 #include "src/objects/field-type.h"
@@ -69,7 +69,6 @@
 #include "src/objects/lookup-inl.h"
 #include "src/objects/map-inl.h"
 #include "src/objects/map.h"
-#include "src/objects/megadom-handler-inl.h"
 #include "src/objects/microtask-inl.h"
 #include "src/objects/module-inl.h"
 #include "src/objects/object-conversions-inl.h"
@@ -666,19 +665,11 @@ MaybeDirectHandle<String> Object::NoSideEffectsToMaybeString(
       DirectHandle<Object> ctor = JSReceiver::GetDataProperty(
           isolate, receiver, isolate->factory()->constructor_string());
       if (IsJSFunctionOrBoundFunctionOrWrappedFunction(*ctor)) {
-        auto ClearExceptionIfNeeded = [isolate]() {
-          if (isolate->has_exception() &&
-              isolate->is_catchable_by_javascript(isolate->exception())) {
-            isolate->clear_exception();
-          }
-        };
-
         DirectHandle<String> ctor_name;
         if (DirectHandle<JSBoundFunction> bound_fun;
             TryCast<JSBoundFunction>(ctor, &bound_fun)) {
-          if (!JSBoundFunction::GetName(isolate, bound_fun)
+          if (!JSBoundFunction::GetName(isolate, bound_fun, kDontThrow)
                    .ToHandle(&ctor_name)) {
-            ClearExceptionIfNeeded();
             return {};
           }
         } else if (DirectHandle<JSFunction> js_fun;
@@ -686,9 +677,8 @@ MaybeDirectHandle<String> Object::NoSideEffectsToMaybeString(
           ctor_name = JSFunction::GetName(isolate, js_fun);
         } else if (DirectHandle<JSWrappedFunction> wrapped_fun;
                    TryCast<JSWrappedFunction>(ctor, &wrapped_fun)) {
-          if (!JSWrappedFunction::GetName(isolate, wrapped_fun)
+          if (!JSWrappedFunction::GetName(isolate, wrapped_fun, kDontThrow)
                    .ToHandle(&ctor_name)) {
-            ClearExceptionIfNeeded();
             return {};
           }
         } else {
@@ -698,13 +688,13 @@ MaybeDirectHandle<String> Object::NoSideEffectsToMaybeString(
         if (ctor_name->length() != 0) {
           IncrementalStringBuilder builder(isolate);
           builder.AppendCStringLiteral("#<");
-          builder.AppendString(ctor_name);
+          // This threshold must be sufficiently far below String::kMaxLength
+          // that the {builder}'s result can never exceed that limit.
+          constexpr uint32_t kMaxPrintedStringLength = 1000;
+          builder.AppendStringCapped(ctor_name, kMaxPrintedStringLength);
           builder.AppendCharacter('>');
 
-          DirectHandle<String> result;
-          if (builder.Finish().ToHandle(&result)) return result;
-          ClearExceptionIfNeeded();
-          return {};
+          return builder.Finish().ToHandleChecked();
         }
       }
     }
@@ -2017,10 +2007,6 @@ void Tuple2::BriefPrintDetails(std::ostream& os) {
   os << " " << Brief(value1()) << ", " << Brief(value2());
 }
 
-void MegaDomHandler::BriefPrintDetails(std::ostream& os) {
-  os << " " << Brief(accessor(kAcquireLoad)) << ", " << Brief(context());
-}
-
 void ClassPositions::BriefPrintDetails(std::ostream& os) {
   os << " " << start() << ", " << end();
 }
@@ -2181,10 +2167,6 @@ int HeapObject::SizeFromMap(Tagged<Map> map) const {
     return DoubleStringCache::SizeFor(
         UncheckedCast<DoubleStringCache>(this)->capacity());
   }
-  if (instance_type == EMBEDDER_DATA_ARRAY_TYPE) {
-    return EmbedderDataArray::SizeFor(
-        UncheckedCast<EmbedderDataArray>(this)->length());
-  }
   if (instance_type == HOLE_TYPE) {
     return sizeof(Hole);
   }
@@ -2284,31 +2266,31 @@ template <typename IsolateT>
 void HeapObject::RehashBasedOnMap(IsolateT* isolate) {
   switch (map()->instance_type()) {
     case HASH_TABLE_TYPE:
-      Cast<ObjectHashTable>(this)->Rehash();
+      Cast<ObjectHashTable>(this)->Rehash(isolate);
       break;
     case NAME_DICTIONARY_TYPE:
-      Cast<NameDictionary>(this)->Rehash();
+      Cast<NameDictionary>(this)->Rehash(isolate);
       break;
     case NAME_TO_INDEX_HASH_TABLE_TYPE:
-      Cast<NameToIndexHashTable>(this)->Rehash();
+      Cast<NameToIndexHashTable>(this)->Rehash(isolate);
       break;
     case REGISTERED_SYMBOL_TABLE_TYPE:
-      Cast<RegisteredSymbolTable>(this)->Rehash();
+      Cast<RegisteredSymbolTable>(this)->Rehash(isolate);
       break;
     case SWISS_NAME_DICTIONARY_TYPE:
       Cast<SwissNameDictionary>(this)->Rehash(isolate);
       break;
     case GLOBAL_DICTIONARY_TYPE:
-      Cast<GlobalDictionary>(this)->Rehash();
+      Cast<GlobalDictionary>(this)->Rehash(isolate);
       break;
     case NUMBER_DICTIONARY_TYPE:
-      Cast<NumberDictionary>(this)->Rehash();
+      Cast<NumberDictionary>(this)->Rehash(isolate);
       break;
     case SIMPLE_NAME_DICTIONARY_TYPE:
-      Cast<SimpleNameDictionary>(this)->Rehash();
+      Cast<SimpleNameDictionary>(this)->Rehash(isolate);
       break;
     case SIMPLE_NUMBER_DICTIONARY_TYPE:
-      Cast<SimpleNumberDictionary>(this)->Rehash();
+      Cast<SimpleNumberDictionary>(this)->Rehash(isolate);
       break;
     case DESCRIPTOR_ARRAY_TYPE:
       DCHECK_LE(1, Cast<DescriptorArray>(this)->number_of_descriptors());
@@ -2358,8 +2340,10 @@ template void HeapObject::RehashBasedOnMap(LocalIsolate* isolate);
 
 bool HeapObject::CheckRequiredAlignment() const {
   const InSharedSpace in_shared_space{HeapLayout::InWritableSharedSpace(this)};
+  const InTrustedSpace in_trusted_space{
+      TrustedHeapLayout::InTrustedSpace(this)};
   AllocationAlignment alignment =
-      HeapObject::RequiredAlignment(in_shared_space, map());
+      HeapObject::RequiredAlignment(in_shared_space, in_trusted_space, map());
   CHECK_EQ(0, MainAllocator::GetFillToAlign(address(), alignment));
   return true;
 }
@@ -2717,8 +2701,13 @@ Maybe<bool> Object::SetSuperProperty(LookupIterator* it,
                                store_origin);
 
       case LookupIterator::WASM_OBJECT:
+#if V8_ENABLE_WEBASSEMBLY
+        if (v8_flags.wasm_custom_descriptors) continue;
         RETURN_FAILURE(it->isolate(), kThrowOnError,
                        NewTypeError(MessageTemplate::kWasmObjectsAreOpaque));
+#else
+        UNREACHABLE();
+#endif  // V8_ENABLE_WEBASSEMBLY
 
       case LookupIterator::MODULE_NAMESPACE: {
         PropertyDescriptor desc;
@@ -2891,10 +2880,12 @@ Maybe<bool> Object::AddDataProperty(LookupIterator* it,
 
   if (it->ExtendingNonExtensible(receiver)) {
     DCHECK(!it->GetName()->IsPrivateBrand());
-    if (IsWasmObject(*receiver)) {
+#if V8_ENABLE_WEBASSEMBLY
+    if (IsWasmObject(*receiver) && !v8_flags.wasm_custom_descriptors) {
       RETURN_FAILURE(it->isolate(), kThrowOnError,
                      NewTypeError(MessageTemplate::kWasmObjectsAreOpaque));
     }
+#endif  // V8_ENABLE_WEBASSEMBLY
     RETURN_FAILURE(isolate, GetShouldThrow(it->isolate(), should_throw),
                    NewTypeError(semantics == EnforceDefineSemantics::kDefine
                                     ? MessageTemplate::kDefineDisallowed
@@ -4156,10 +4147,10 @@ void DescriptorArray::Initialize(Tagged<EnumCache> empty_enum_cache,
   set_number_of_all_descriptors(nof_descriptors + slack, kReleaseStore);
   set_number_of_descriptors(nof_descriptors);
   set_enum_cache(empty_enum_cache, SKIP_WRITE_BARRIER);
-#ifdef V8_ENABLE_DESCRIPTOR_ARRAY_LOOKUP_TABLE
+#ifdef V8_ADD_DESCRIPTOR_ARRAY_LOOKUP_TABLE
   set_lookup_table(UncheckedCast<Undefined>(undefined_value),
                    SKIP_WRITE_BARRIER);
-#endif  // V8_ENABLE_DESCRIPTOR_ARRAY_LOOKUP_TABLE
+#endif  // V8_ADD_DESCRIPTOR_ARRAY_LOOKUP_TABLE
   set_flags(Flags().with_fast_iterable(FastIterableState::kUnknown),
             kRelaxedStore);
   MemsetTagged(GetDescriptorSlot(0), undefined_value,
@@ -5092,8 +5083,8 @@ MaybeHandle<JSPromise> JSPromise::PerformPromiseAll(
 
   if (length >= static_cast<int>(PropertyArray::HashField::kMax)) {
     DirectHandle<Object> error = factory->NewRangeError(
-        MessageTemplate::kTooManyElementsInPromiseCombinator,
-        factory->NewStringFromAsciiChecked("all"));
+        MessageTemplate::kTooManyElements,
+        factory->NewStringFromAsciiChecked("Promise.all"));
     RETURN_ON_EXCEPTION(isolate, Execution::Call(isolate, capability_reject,
                                                  factory->undefined_value(),
                                                  base::VectorOf(&error, 1)));
@@ -5221,7 +5212,9 @@ Handle<Derived> HashTable<Derived, Shape>::NewInternal(
 }
 
 template <typename Derived, typename Shape>
-void HashTable<Derived, Shape>::Rehash(Tagged<Derived> new_table) {
+template <typename IsolateT>
+void HashTable<Derived, Shape>::Rehash(IsolateT* isolate,
+                                       Tagged<Derived> new_table) {
   DisallowGarbageCollection no_gc;
   WriteBarrierModeScope mode = new_table->GetWriteBarrierMode(no_gc);
 
@@ -5241,7 +5234,7 @@ void HashTable<Derived, Shape>::Rehash(Tagged<Derived> new_table) {
     uint32_t hash = TodoShape::HashForObject(roots, k);
     uint32_t insertion_index =
         EntryToIndex(new_table->FindInsertionEntry(roots, hash));
-    new_table->set_key(insertion_index, get(from_index), *mode);
+    new_table->set_key(isolate, insertion_index, get(from_index), *mode);
     for (int j = 1; j < TodoShape::kEntrySize; j++) {
       new_table->set(insertion_index + j, get(from_index + j), *mode);
     }
@@ -5266,7 +5259,9 @@ InternalIndex HashTable<Derived, Shape>::EntryForProbe(ReadOnlyRoots roots,
 }
 
 template <typename Derived, typename Shape>
-void HashTable<Derived, Shape>::Swap(InternalIndex entry1, InternalIndex entry2,
+template <typename IsolateT>
+void HashTable<Derived, Shape>::Swap(IsolateT* isolate, InternalIndex entry1,
+                                     InternalIndex entry2,
                                      WriteBarrierMode mode) {
   int index1 = EntryToIndex(entry1);
   int index2 = EntryToIndex(entry2);
@@ -5275,18 +5270,19 @@ void HashTable<Derived, Shape>::Swap(InternalIndex entry1, InternalIndex entry2,
   for (int j = 0; j < TodoShape::kEntrySize; j++) {
     temp[j] = get(index1 + j);
   }
-  self->set_key(index1, get(index2), mode);
+  self->set_key(isolate, index1, get(index2), mode);
   for (int j = 1; j < TodoShape::kEntrySize; j++) {
     set(index1 + j, get(index2 + j), mode);
   }
-  self->set_key(index2, temp[0], mode);
+  self->set_key(isolate, index2, temp[0], mode);
   for (int j = 1; j < TodoShape::kEntrySize; j++) {
     set(index2 + j, temp[j], mode);
   }
 }
 
 template <typename Derived, typename Shape>
-void HashTable<Derived, Shape>::Rehash() {
+template <typename IsolateT>
+void HashTable<Derived, Shape>::Rehash(IsolateT* isolate) {
   DisallowGarbageCollection no_gc;
   WriteBarrierModeScope mode = GetWriteBarrierMode(no_gc);
   EarlyReadOnlyRoots roots = ReadOnlyHeap::EarlyGetReadOnlyRoots(this);
@@ -5312,7 +5308,7 @@ void HashTable<Derived, Shape>::Rehash() {
       if (!IsKey(roots, target_key) ||
           EntryForProbe(roots, target_key, probe, target) != target) {
         // Put the current element into the correct position.
-        Swap(current, target, *mode);
+        Swap(isolate, current, target, *mode);
         // The other element will be processed on the next iteration,
         // so don't advance {current} here!
       } else {
@@ -5329,7 +5325,7 @@ void HashTable<Derived, Shape>::Rehash() {
   Derived* self = static_cast<Derived*>(this);
   for (InternalIndex current : InternalIndex::Range(capacity)) {
     if (KeyAt(current) == the_hole) {
-      self->set_key(EntryToIndex(current) + kEntryKeyIndex, undefined,
+      self->set_key(isolate, EntryToIndex(current) + kEntryKeyIndex, undefined,
                     SKIP_WRITE_BARRIER);
     }
   }
@@ -5354,7 +5350,7 @@ HandleType<Derived> HashTable<Derived, Shape>::EnsureCapacity(
       isolate, new_nof,
       use_old_space ? AllocationType::kOld : AllocationType::kYoung);
 
-  table->Rehash(*new_table);
+  table->Rehash(isolate, *new_table);
   return new_table;
 }
 
@@ -5381,7 +5377,7 @@ HashTable<Derived, Shape>::TryEnsureCapacity(IsolateT* isolate,
     return {};
   }
 
-  table->Rehash(*new_table);
+  table->Rehash(isolate, *new_table);
   return new_table;
 }
 
@@ -5444,7 +5440,7 @@ HandleType<Derived> HashTable<Derived, Shape>::Shrink(Isolate* isolate,
       use_old_space ? AllocationType::kOld : AllocationType::kYoung,
       USE_CUSTOM_MINIMUM_CAPACITY);
 
-  table->Rehash(*new_table);
+  table->Rehash(isolate, *new_table);
   return new_table;
 }
 
@@ -5984,7 +5980,7 @@ void RehashObjectHashTableAndGCIfNeeded(Isolate* isolate, HandleType<T> table) {
   // Rehash if more than 33% of the entries are deleted entries.
   // TODO(verwaest): Consider to shrink the fixed array in place.
   if ((table->NumberOfDeletedElements() << 1) > table->NumberOfElements()) {
-    table->Rehash();
+    table->Rehash(isolate);
   }
   // If we're out of luck, we didn't get a GC recently, and so rehashing
   // isn't enough to avoid a crash.
@@ -5996,7 +5992,7 @@ void RehashObjectHashTableAndGCIfNeeded(Isolate* isolate, HandleType<T> table) {
         isolate->heap()->CollectAllGarbage(
             GCFlag::kNoFlags, GarbageCollectionReason::kFullHashtable);
       }
-      table->Rehash();
+      table->Rehash(isolate);
     }
   }
 }
@@ -6023,7 +6019,8 @@ Handle<Derived> ObjectHashTableBase<Derived, Shape>::Put(
 
   // Check whether the hash table should be extended.
   table = Derived::EnsureCapacity(isolate, table);
-  table->AddEntry(table->FindInsertionEntry(isolate, hash), *key, *value);
+  table->AddEntry(isolate, table->FindInsertionEntry(isolate, hash), *key,
+                  *value);
   return table;
 }
 
@@ -6061,11 +6058,12 @@ Handle<Derived> ObjectHashTableBase<Derived, Shape>::Remove(
 }
 
 template <typename Derived, typename Shape>
-void ObjectHashTableBase<Derived, Shape>::AddEntry(InternalIndex entry,
+void ObjectHashTableBase<Derived, Shape>::AddEntry(Isolate* isolate,
+                                                   InternalIndex entry,
                                                    Tagged<Object> key,
                                                    Tagged<Object> value) {
   Derived* self = static_cast<Derived*>(this);
-  self->set_key(Derived::EntryToIndex(entry), key);
+  self->set_key(isolate, Derived::EntryToIndex(entry), key);
   self->set(Derived::EntryToValueIndex(entry), value);
   self->ElementAdded();
 }
@@ -6441,6 +6439,14 @@ void PropertyCell::InvalidateProtector(Isolate* isolate) {
   }
 }
 
+void PropertyCell::ResetProtectorForReprl() {
+  if (value() != Smi::FromInt(Protectors::kProtectorValid)) {
+    DCHECK_EQ(value(), Smi::FromInt(Protectors::kProtectorInvalid));
+    set_value(Smi::FromInt(Protectors::kProtectorValid), kReleaseStore,
+              SKIP_WRITE_BARRIER);
+  }
+}
+
 // static
 bool PropertyCell::CheckDataIsCompatible(PropertyDetails details,
                                          Tagged<Object> value) {
@@ -6487,27 +6493,21 @@ bool PropertyCell::CanTransitionTo(PropertyDetails new_details,
 }
 #endif  // DEBUG
 
-int JSGeneratorObject::code_offset() const {
-  DCHECK(IsSmi(input_or_debug_pos()));
-  int code_offset = Smi::ToInt(input_or_debug_pos());
-
-  // The stored bytecode offset is relative to a different base than what
-  // is used in the source position table, hence the subtraction.
-  code_offset -= BytecodeArray::kHeaderSize - kHeapObjectTag;
-  return code_offset;
+int JSGeneratorObject::code_offset(Tagged<BytecodeArray> bytecode) const {
+  int suspend_id = continuation();
+  // Checks is_suspended() without loading continuation() a second time.
+  CHECK_GE(suspend_id, 0);
+  return interpreter::BytecodeArrayIterator::GetGeneratorResumeOffset(
+      bytecode, suspend_id);
 }
 
-int JSGeneratorObject::source_position() const {
-  CHECK(is_suspended());
-  DCHECK(function()->shared()->HasBytecodeArray());
-  Isolate* isolate = Isolate::Current();
-  DCHECK(function()
-             ->shared()
-             ->GetBytecodeArray(isolate)
-             ->HasSourcePositionTable());
-  Tagged<BytecodeArray> bytecode =
-      function()->shared()->GetBytecodeArray(isolate);
-  return bytecode->SourcePosition(code_offset());
+int JSGeneratorObject::source_position(Isolate* isolate) const {
+  DisallowGarbageCollection no_gc;
+  Tagged<SharedFunctionInfo> shared = function()->shared();
+  DCHECK(shared->HasBytecodeArray());
+  Tagged<BytecodeArray> bytecode = shared->GetBytecodeArray(isolate);
+  DCHECK(bytecode->HasSourcePositionTable());
+  return bytecode->SourcePosition(code_offset(bytecode));
 }
 
 // static
@@ -6636,6 +6636,11 @@ bool MapWord::IsMapOrForwarded(Tagged<Map> map) {
 #define EXTERN_DEFINE_HASH_TABLE(DERIVED, SHAPE)                               \
   template class EXPORT_TEMPLATE_DEFINE(V8_EXPORT_PRIVATE)                     \
       HashTable<DERIVED, SHAPE>;                                               \
+                                                                               \
+  template EXPORT_TEMPLATE_DEFINE(V8_EXPORT_PRIVATE) void                      \
+  HashTable<DERIVED, SHAPE>::Rehash(Isolate*);                                 \
+  template EXPORT_TEMPLATE_DEFINE(V8_EXPORT_PRIVATE) void                      \
+  HashTable<DERIVED, SHAPE>::Rehash(LocalIsolate*);                            \
                                                                                \
   template EXPORT_TEMPLATE_DEFINE(V8_EXPORT_PRIVATE) MaybeHandle<DERIVED>      \
   HashTable<DERIVED, SHAPE>::TryNew(Isolate*, uint32_t, AllocationType,        \

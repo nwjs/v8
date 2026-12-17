@@ -676,6 +676,8 @@ Builtins::JSBuiltinStateFlags Builtins::GetJSBuiltinState(Builtin builtin) {
     case Builtin::kArrayForEachLoopEagerDeoptContinuation:
     case Builtin::kArrayForEachLoopLazyDeoptContinuation:
     case Builtin::kArraySortContinueFromSnapshotEagerDeoptContinuation:
+    case Builtin::
+        kArraySortContinueFromSnapshotAfterCallbackEagerDeoptContinuation:
     case Builtin::kArraySortContinueFromSnapshotLazyDeoptContinuation:
     case Builtin::kArrayMapPreLoopLazyDeoptContinuation:
     case Builtin::kArrayMapLoopEagerDeoptContinuation:
@@ -859,6 +861,11 @@ Builtins::JSBuiltinStateFlags Builtins::GetJSBuiltinState(Builtin builtin) {
     // --js-iterator-includes
     case Builtin::kIteratorPrototypeIncludes:
       RETURN_FLAG_DEPENDENT_BUILTIN_STATE(v8_flags.js_iterator_includes);
+
+    // --js-iterator-chunking
+    case Builtin::kIteratorPrototypeChunks:
+    case Builtin::kIteratorPrototypeWindows:
+      RETURN_FLAG_DEPENDENT_BUILTIN_STATE(v8_flags.js_iterator_chunking);
 
     default: {
       // Treat all other JS builtins as mandatory core JS language builtins.

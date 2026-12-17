@@ -308,6 +308,7 @@ void MaglevAssembler::PushReverse(T... vals) {
 
 inline void MaglevAssembler::BindJumpTarget(Label* label) {
   MacroAssembler::BindJumpTarget(label);
+  set_reachable(true);
 }
 
 inline void MaglevAssembler::BindBlock(BasicBlock* block) {
@@ -950,6 +951,16 @@ inline void MaglevAssembler::StoreInt32(MemOperand dst, Register src) {
   Sw(src, dst);
 }
 
+inline void MaglevAssembler::LoadFloat16(DoubleRegister dst, MemOperand src) {
+  UNREACHABLE();
+}
+inline uint8_t MaglevAssembler::StoreFloat16GeneralTemporaryCount() {
+  return 0;
+}
+inline uint8_t MaglevAssembler::StoreFloat16DoubleTemporaryCount() { return 0; }
+inline void MaglevAssembler::StoreFloat16(MemOperand dst, DoubleRegister src) {
+  UNREACHABLE();
+}
 inline void MaglevAssembler::LoadFloat32(DoubleRegister dst, MemOperand src) {
   LoadFloat(dst, src);
   // Convert Float32 to double(Float64)
@@ -980,6 +991,24 @@ inline void MaglevAssembler::StoreFloat64(MemOperand dst, DoubleRegister src) {
   StoreDouble(src, dst);
 }
 
+inline void MaglevAssembler::LoadUnalignedFloat16(DoubleRegister dst,
+                                                  Register base,
+                                                  Register index) {
+  UNREACHABLE();
+}
+inline void MaglevAssembler::LoadUnalignedFloat16AndReverseByteOrder(
+    DoubleRegister dst, Register base, Register index) {
+  UNREACHABLE();
+}
+inline void MaglevAssembler::StoreUnalignedFloat16(Register base,
+                                                   Register index,
+                                                   DoubleRegister src) {
+  UNREACHABLE();
+}
+inline void MaglevAssembler::ReverseByteOrderAndStoreUnalignedFloat16(
+    Register base, Register index, DoubleRegister src) {
+  UNREACHABLE();
+}
 inline void MaglevAssembler::LoadUnalignedFloat32(DoubleRegister dst,
                                                   Register base,
                                                   Register index) {
@@ -1104,7 +1133,7 @@ inline void MaglevAssembler::ToUint8Clamped(Register result,
   // fcvt.l.d converts float64 to int64 with round-to-nearest-even (RNE),
   // matching the ECMA-262 §7.1.12 ToUint8Clamp rounding semantics.
   fcvt_l_d(result, value, RNE);
-  MacroAssembler::Branch(done);
+  Jump(done);
 }
 
 template <typename NodeT>
@@ -1546,11 +1575,13 @@ inline void MaglevAssembler::CallSelf() {
 inline void MaglevAssembler::Jump(Label* target, Label::Distance distance) {
   DCHECK(!IsDeoptLabel(target));
   MacroAssembler::Branch(target, distance);
+  set_reachable(false);
 }
 
 inline void MaglevAssembler::JumpToDeopt(Label* target) {
   DCHECK(IsDeoptLabel(target));
   MacroAssembler::Branch(target);
+  set_reachable(false);
 }
 
 inline void MaglevAssembler::EmitEagerDeoptStress(Label* target) {
@@ -1670,7 +1701,7 @@ void MaglevAssembler::JumpIfHoleNan(DoubleRegister value, Register scratch,
          ZoneLabelRef is_hole, ZoneLabelRef is_not_hole) {
         masm->ExtractHighWordFromF64(scratch, value);
         masm->CompareInt32AndJumpIf(scratch, kHoleNanUpper32, kEqual, *is_hole);
-        masm->MacroAssembler::Branch(*is_not_hole);
+        masm->Jump(*is_not_hole);
       },
       value, scratch, is_hole, is_not_hole);
   Register scratch2 = temps.AcquireScratch();

@@ -12,7 +12,6 @@
 #include "include/v8-persistent-handle.h"
 #include "include/v8-promise.h"
 #include "include/v8-wasm.h"
-#include "src/api/api-arguments.h"
 #include "src/api/api-inl.h"
 #include "src/api/api-natives.h"
 #include "src/base/logging.h"
@@ -85,10 +84,11 @@ class WasmStreaming::WasmStreamingImpl {
     i::HandleScope scope(i_isolate_);
     streaming_decoder_->Abort();
 
-    // If no exception value is provided, we do not reject the promise. This can
-    // happen when streaming compilation gets aborted when no script execution
-    // is allowed anymore, e.g. when a browser tab gets refreshed.
-    if (exception.is_null()) return;
+    // If no exception value is provided, or if execution is already
+    // terminating, we do not reject the promise. This can happen when
+    // streaming compilation gets aborted when no script execution is allowed
+    // anymore, e.g. when a browser tab gets refreshed.
+    if (exception.is_null() || i_isolate_->is_execution_terminating()) return;
 
     resolver_->OnCompilationFailed(exception.ToHandleChecked());
   }
@@ -176,11 +176,15 @@ std::shared_ptr<WasmStreaming> WasmStreaming::Unpack(Isolate* isolate,
 class WasmModuleCompilation::Impl {
  public:
   Impl(WasmEnabledFeatures enabled_features, CompileTimeImports compile_imports)
-      : streaming_decoder_(i::wasm::GetWasmEngine()->StartStreamingCompilation(
-            enabled_features, std::move(compile_imports),
-            "WasmModuleCompilation", resolver_)) {}
+      : streaming_decoder_(
+            (i::v8_flags.jitless && !i::v8_flags.wasm_jitless)
+                ? nullptr
+                : i::wasm::GetWasmEngine()->StartStreamingCompilation(
+                      enabled_features, std::move(compile_imports),
+                      "WasmModuleCompilation", resolver_)) {}
 
   void OnBytesReceived(const uint8_t* bytes, size_t size) {
+    if (!streaming_decoder_) return;
     streaming_decoder_->OnBytesReceived(base::VectorOf(bytes, size));
   }
 
@@ -190,6 +194,14 @@ class WasmModuleCompilation::Impl {
           std::variant<Local<WasmModuleObject>, Local<Value>> module_or_error)>&
           resolution_callback) {
     DCHECK_NULL(resolver_->callback_);
+    if (!streaming_decoder_) {
+      DCHECK(i::v8_flags.jitless && !i::v8_flags.wasm_jitless);
+      i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(isolate);
+      ErrorThrower thrower(i_isolate, "WasmModuleCompilation");
+      thrower.CompileError("Wasm code generation disallowed in jitless mode");
+      resolution_callback(Local<Value>{Utils::ToLocal(thrower.Reify())});
+      return;
+    }
     resolver_->callback_ = resolution_callback;
 
     // Hold a local reference in case the embedder destroys
@@ -207,10 +219,14 @@ class WasmModuleCompilation::Impl {
                               /*can_finish_synchronously=*/true);
   }
 
-  void Abort() { streaming_decoder_->Abort(); }
+  void Abort() {
+    if (!streaming_decoder_) return;
+    streaming_decoder_->Abort();
+  }
 
   void SetMoreFunctionsCanBeSerializedCallback(
       std::function<void(CompiledWasmModule)> callback) {
+    if (!streaming_decoder_) return;
     streaming_decoder_->SetMoreFunctionsCanBeSerializedCallback(
         [callback = std::move(callback),
          url = streaming_decoder_->shared_url()](
@@ -220,10 +236,14 @@ class WasmModuleCompilation::Impl {
   }
 
   void SetHasCompiledModuleBytes() {
+    if (!streaming_decoder_) return;
     streaming_decoder_->SetHasCompiledModuleBytes();
   }
 
-  void SetUrl(std::string_view url) { streaming_decoder_->SetUrl(url); }
+  void SetUrl(std::string_view url) {
+    if (!streaming_decoder_) return;
+    streaming_decoder_->SetUrl(url);
+  }
 
  private:
   class Resolver final : public i::wasm::CompilationResultResolver {
@@ -753,34 +773,6 @@ MaybeDirectHandle<Map> GetDerivedMap(Isolate* isolate, BuiltinArguments& args) {
                                    Cast<JSReceiver>(args.new_target()));
 }
 
-// Adapter to invoke the embedder-supplied Wasm module/instance callback (or
-// the deprecated v8::ExtensionCallback, which expects a
-// v8::FunctionCallbackInfo) from a CPP constructor builtin.
-// Returns true if the callback handled the call (by throwing an exception) and
-// the caller should abort, or false if normal execution should proceed.
-// TODO(crbug.com/572830550): Remove deprecated_callback once embedders have
-// migrated to WasmModuleCallback / WasmInstanceCallback.
-bool InvokeWasmEmbedderCallback(Isolate* isolate, WasmModuleCallback callback,
-                                ExtensionCallback deprecated_callback,
-                                BuiltinArguments& args) {
-  DirectHandle<Object> arg0 = args.atOrUndefined(isolate, 1);
-  if (callback != nullptr &&
-      callback(reinterpret_cast<v8::Isolate*>(isolate), Utils::ToLocal(arg0))) {
-    return true;
-  }
-  if (V8_LIKELY(deprecated_callback == nullptr)) {
-    return false;
-  }
-  // Synthesize a minimal FunctionCallbackInfo with argc, isolate, and arg0.
-  using FCA = FunctionCallbackArguments;
-  Address values[FCA::kFirstJSArgumentIndex + 1] = {};
-  values[FCA::kArgcIndex] = 1;
-  values[FCA::kIsolateIndex] = reinterpret_cast<Address>(isolate);
-  values[FCA::kFirstJSArgumentIndex] = (*arg0).ptr();
-  return deprecated_callback(
-      *reinterpret_cast<const v8::FunctionCallbackInfo<v8::Value>*>(values));
-}
-
 }  // namespace
 
 // WebAssembly.compile(bytes, options) -> Promise
@@ -837,7 +829,7 @@ void WasmStreamingCallbackForTesting(
   ErrorThrower& thrower = js_api_scope.thrower();
 
   std::shared_ptr<v8::WasmStreaming> streaming =
-      v8::WasmStreaming::Unpack(info.GetIsolate(), info.DataV2());
+      v8::WasmStreaming::Unpack(info.GetIsolate(), info.Data());
 
   // We don't check the buffer length up front, to allow d8 to test that the
   // streaming decoder implementation handles overly large inputs correctly.
@@ -857,8 +849,8 @@ void WasmStreamingStartCallback(
     const v8::FunctionCallbackInfo<v8::Value>& info) {
   DCHECK(ValidateCallbackInfo(info));
   Isolate* isolate = reinterpret_cast<Isolate*>(info.GetIsolate());
-  auto managed = Cast<CppGCManaged<WasmStreaming>>(
-      Utils::OpenDirectHandle(*info.DataV2()));
+  auto managed =
+      Cast<CppGCManaged<WasmStreaming>>(Utils::OpenDirectHandle(*info.Data()));
   if (!managed->get()) return;
   isolate->wasm_streaming_callback()(info);
 }
@@ -867,7 +859,7 @@ void WasmStreamingPromiseFailedCallback(
     const v8::FunctionCallbackInfo<v8::Value>& info) {
   DCHECK(ValidateCallbackInfo(info));
   std::shared_ptr<v8::WasmStreaming> streaming =
-      v8::WasmStreaming::Unpack(info.GetIsolate(), info.DataV2());
+      v8::WasmStreaming::Unpack(info.GetIsolate(), info.Data());
   if (!streaming) return;
   streaming->Abort(info[0]);
 }
@@ -1012,10 +1004,11 @@ void WebAssemblyValidateImpl(const v8::FunctionCallbackInfo<v8::Value>& info) {
 BUILTIN(WebAssemblyModule) {
   WasmJSConstructorScope js_api_scope{isolate, "WebAssembly.Module()"};
   ErrorThrower& thrower = js_api_scope.thrower();
-  if (InvokeWasmEmbedderCallback(isolate, isolate->wasm_module_callback(),
-                                 isolate->deprecated_wasm_module_callback(),
-                                 args)) {
-    return js_api_scope.AssertException();
+  if (WasmModuleCallback callback = isolate->wasm_module_callback()) {
+    if (callback(reinterpret_cast<v8::Isolate*>(isolate),
+                 Utils::ToLocal(args.atOrUndefined(isolate, 1)))) {
+      return js_api_scope.AssertException();
+    }
   }
   RecordCompilationMethod(isolate, kSyncCompilation);
 
@@ -1123,10 +1116,11 @@ BUILTIN(WebAssemblyInstance) {
   isolate->CountUsage(
       v8::Isolate::UseCounterFeature::kWebAssemblyInstantiation);
 
-  if (InvokeWasmEmbedderCallback(isolate, isolate->wasm_instance_callback(),
-                                 isolate->deprecated_wasm_instance_callback(),
-                                 args)) {
-    return js_api_scope.AssertException();
+  if (WasmInstanceCallback callback = isolate->wasm_instance_callback()) {
+    if (callback(reinterpret_cast<v8::Isolate*>(isolate),
+                 Utils::ToLocal(args.atOrUndefined(isolate, 1)))) {
+      return js_api_scope.AssertException();
+    }
   }
 
   if (!CheckConstructCall(args, &thrower, "WebAssembly.Instance")) {
@@ -1292,7 +1286,7 @@ void WebAssemblyInstantiateImpl(
         v8::Isolate* isolate2 = info.GetIsolate();
         Isolate* i_isolate2 = reinterpret_cast<Isolate*>(isolate2);
         HandleScope scope(i_isolate2);
-        Local<v8::FixedArray> data = info.DataV2().As<v8::FixedArray>();
+        Local<v8::FixedArray> data = info.Data().As<v8::FixedArray>();
         DCHECK_EQ(3, data->Length());
         Local<v8::Context> context = data->Get(0).As<v8::Context>();
         Local<Promise::Resolver> promise_resolver =
@@ -1333,7 +1327,7 @@ void WebAssemblyInstantiateImpl(
       [](const v8::FunctionCallbackInfo<v8::Value>& info) {
         v8::HandleScope scope(info.GetIsolate());
         Local<Promise::Resolver> instantiation_promise_resolver =
-            info.DataV2().As<v8::Value>().As<Promise::Resolver>();
+            info.Data().As<v8::Value>().As<Promise::Resolver>();
 
         instantiation_promise_resolver
             ->Reject(info.GetIsolate()->GetCurrentContext(), info[0])
@@ -2273,7 +2267,7 @@ BUILTIN(WebAssemblyException) {
 }
 
 // WebAssembly.promising(Function) -> Function
-void WebAssemblyPromising(const v8::FunctionCallbackInfo<v8::Value>& info) {
+void WebAssemblyPromisingImpl(const v8::FunctionCallbackInfo<v8::Value>& info) {
   WasmJSApiScope js_api_scope{info, "WebAssembly.promising()"};
   auto [isolate, thrower] = js_api_scope.isolate_and_thrower();
   isolate->CountUsage(v8::Isolate::kWasmJavaScriptPromiseIntegration);
@@ -3464,7 +3458,7 @@ bool WasmJs::InstallJSPromiseIntegration(Isolate* isolate,
                    Context::WASM_SUSPENDING_CONSTRUCTOR_INDEX,
                    WASM_SUSPENDING_OBJECT_TYPE,
                    WasmSuspendingObject::kHeaderSize, "WebAssembly.Suspending");
-  InstallFunc(isolate, webassembly, "promising", WebAssemblyPromising, 1);
+  InstallFunc(isolate, webassembly, "promising", wasm::WebAssemblyPromising, 1);
   InstallError(isolate, webassembly, isolate->factory()->SuspendError_string(),
                Context::WASM_SUSPEND_ERROR_FUNCTION_INDEX);
   return true;

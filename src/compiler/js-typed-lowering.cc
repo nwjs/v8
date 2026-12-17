@@ -392,7 +392,7 @@ class JSBinopReduction final {
     Type node_type = NodeProperties::GetType(node_);
     NodeProperties::SetType(node_, Type::Intersect(node_type, type, zone()));
 
-    return lowering_->Changed(node_);
+    return JSTypedLowering::Changed(node_);
   }
 
   Reduction ChangeToSpeculativeOperator(const Operator* op, Type upper_bound) {
@@ -430,7 +430,7 @@ class JSBinopReduction final {
     NodeProperties::SetType(node_,
                             Type::Intersect(node_type, upper_bound, zone()));
 
-    return lowering_->Changed(node_);
+    return JSTypedLowering::Changed(node_);
   }
 
   const Operator* NumberOp() {
@@ -1344,6 +1344,9 @@ Reduction JSTypedLowering::ReduceJSToObject(Node* node) {
     return Replace(receiver);
   }
 
+  Type node_type = NodeProperties::GetType(node);
+  DCHECK(node_type.Is(Type::Receiver()));
+
   // Check whether {receiver} is a spec object.
   Node* check = graph()->NewNode(simplified()->ObjectIsReceiver(), receiver);
   Node* branch =
@@ -1351,7 +1354,10 @@ Reduction JSTypedLowering::ReduceJSToObject(Node* node) {
 
   Node* if_true = graph()->NewNode(common()->IfTrue(), branch);
   Node* etrue = effect;
-  Node* rtrue = receiver;
+  // Preserve {node}'s receiver type on the true branch so collapsing the
+  // resulting Phi cannot widen the type back to {receiver}.
+  Node* rtrue = etrue = graph()->NewNode(common()->TypeGuard(node_type),
+                                         receiver, etrue, if_true);
 
   Node* if_false = graph()->NewNode(common()->IfFalse(), branch);
   Node* efalse = effect;
@@ -1368,10 +1374,10 @@ Reduction JSTypedLowering::ReduceJSToObject(Node* node) {
                          jsgraph()->HeapConstantNoHole(callable.code()),
                          receiver, context, frame_state, efalse, if_false);
 
-    // We preserve the type of {node}. This is generally useful (to  enable
+    // We preserve the type of {node}. This is generally useful (to enable
     // type-based optimizations), and is also required in order to help
     // verification of TypeGuards.
-    NodeProperties::SetType(call, NodeProperties::GetType(node));
+    NodeProperties::SetType(call, node_type);
   }
 
   // Update potential {IfException} uses of {node} to point to the above
@@ -2115,7 +2121,7 @@ Reduction JSTypedLowering::ReduceJSCall(Node* node) {
           native_context.global_proxy_object(broker()), broker());
       receiver = effect = graph()->NewNode(
           simplified()->ConvertReceiver(convert_mode), receiver,
-          jsgraph()->ConstantNoHole(native_context, broker()), global_proxy,
+          jsgraph()->HeapConstantNoHole(native_context.object()), global_proxy,
           effect, control);
       NodeProperties::ReplaceValueInput(node, receiver, 1);
     }
@@ -2124,7 +2130,7 @@ Reduction JSTypedLowering::ReduceJSCall(Node* node) {
     if (function) {
       NodeProperties::ReplaceContextInput(
           node,
-          jsgraph()->ConstantNoHole(function->context(broker()), broker()));
+          jsgraph()->HeapConstantNoHole(function->context(broker()).object()));
     } else {
       Node* context = effect = graph()->NewNode(
           simplified()->LoadField(AccessBuilder::ForJSFunctionContext()),
@@ -2276,28 +2282,26 @@ Reduction JSTypedLowering::ReduceJSForInNext(Node* node) {
           graph()->NewNode(simplified()->CheckIf(DeoptimizeReason::kWrongMap),
                            check, effect, control);
 
-      // Since the change to LoadElement() below is effectful, we connect
-      // node to all effect uses.
-      ReplaceWithValue(node, node, node, control);
-
-      // Morph the {node} into a LoadElement.
-      node->ReplaceInput(0, cache_array);
-      node->ReplaceInput(1, index);
-      node->ReplaceInput(2, effect);
-      node->ReplaceInput(3, control);
-      node->TrimInputCount(4);
-      ElementAccess access =
-          AccessBuilder::ForJSForInCacheArrayElement(n.Parameters().mode());
-      NodeProperties::ChangeOp(node, simplified()->LoadElement(access));
-      NodeProperties::SetType(node, access.type);
-      break;
-    }
-    case ForInMode::kGeneric: {
-      // Load the next {key} from the {cache_array}.
+      // Load the next {key} from the {cache_array}, keeping the enumerator map
+      // alive so that a GC before the load cannot right-trim the shared enum
+      // cache.
       Node* key = effect = graph()->NewNode(
           simplified()->LoadElement(AccessBuilder::ForJSForInCacheArrayElement(
               n.Parameters().mode())),
           cache_array, index, effect, control);
+      effect = graph()->NewNode(common()->Retain(), cache_type, effect);
+
+      ReplaceWithValue(node, key, effect, control);
+      return Replace(key);
+    }
+    case ForInMode::kGeneric: {
+      // Load the next {key} from the {cache_array}, keeping {cache_type} alive
+      // in case it is an enumerator map owning a shared enum cache.
+      Node* key = effect = graph()->NewNode(
+          simplified()->LoadElement(AccessBuilder::ForJSForInCacheArrayElement(
+              n.Parameters().mode())),
+          cache_array, index, effect, control);
+      effect = graph()->NewNode(common()->Retain(), cache_type, effect);
 
       // Check if the expected map still matches that of the {receiver}.
       Node* check = graph()->NewNode(simplified()->ReferenceEqual(),

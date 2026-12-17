@@ -96,7 +96,6 @@
 #include "src/objects/backing-store.h"
 #include "src/objects/contexts.h"
 #include "src/objects/cpp-heap-object-wrapper-inl.h"
-#include "src/objects/embedder-data-array-inl.h"
 #include "src/objects/embedder-data-slot-inl.h"
 #include "src/objects/hash-table-inl.h"
 #include "src/objects/heap-object-set-map-inl.h"
@@ -356,7 +355,7 @@ class ArrayBufferAllocator : public v8::ArrayBuffer::Allocator {
   }
 
   void* AllocateUninitialized(size_t length) override {
-    return Allocate(length);
+    return allocator_->AllocateUninitialized(length);
   }
 
   void Free(void* data, size_t length) override {
@@ -969,90 +968,43 @@ static_assert(i::Internals::kEmbedderDataSlotSize == i::kEmbedderDataSlotSize);
 static_assert(i::Internals::kEmbedderDataSlotCppHeapPointerOffset ==
               i::EmbedderDataSlot::kCppHeapPointerOffset);
 
-static i::DirectHandle<i::EmbedderDataArray> EmbedderDataFor(
-    Context* context, int index, bool can_grow, const char* location) {
-  auto env = Utils::OpenDirectHandle(context);
+static void CheckEmbedderDataIndex(int index, const char* location) {
   i::Isolate* i_isolate = i::Isolate::Current();
   i::DisallowJavascriptExecutionDebugOnly no_execution(i_isolate);
   i::DisallowExceptionsDebugOnly no_exceptions(i_isolate);
-  bool ok = Utils::ApiCheck(i::IsNativeContext(*env), location,
-                            "Not a native context") &&
-            Utils::ApiCheck(index >= 0, location, "Negative index");
-  if (!ok) return {};
-  // TODO(ishell): remove cast once embedder_data slot has a proper type.
-  i::DirectHandle<i::EmbedderDataArray> data(
-      i::Cast<i::EmbedderDataArray>(env->embedder_data()), i_isolate);
-  if (index < data->length()) return data;
-  if (!Utils::ApiCheck(can_grow && index < i::kEmbedderDataArrayMaxLength,
-                       location, "Index too large")) {
-    return {};
-  }
-  data = i::EmbedderDataArray::EnsureCapacity(i_isolate, data, index);
-  env->set_embedder_data(*data);
-  return data;
+  Utils::ApiCheck(index >= 0, location, "Negative index");
+  Utils::ApiCheck(index < V8_EMBEDDER_DATA_ARRAY_SIZE, location,
+                  "Index too large");
 }
 
 uint32_t Context::GetNumberOfEmbedderDataFields() {
-  auto context = Utils::OpenDirectHandle(this);
-  i::DisallowJavascriptExecutionDebugOnly no_execution;
-  i::DisallowExceptionsDebugOnly no_exceptions;
-  Utils::ApiCheck(i::IsNativeContext(*context),
-                  "Context::GetNumberOfEmbedderDataFields",
-                  "Not a native context");
-  // TODO(ishell): remove cast once embedder_data slot has a proper type.
-  return static_cast<uint32_t>(
-      i::Cast<i::EmbedderDataArray>(context->embedder_data())->length());
+  return V8_EMBEDDER_DATA_ARRAY_SIZE;
 }
 
 v8::Local<v8::Value> Context::SlowGetEmbedderData(int index) {
   const char* location = "v8::Context::GetEmbedderData()";
-  i::DirectHandle<i::EmbedderDataArray> data =
-      EmbedderDataFor(this, index, false, location);
-  if (data.is_null()) return {};
+  CheckEmbedderDataIndex(index, location);
+  i::DirectHandle<i::NativeContext> context = Utils::OpenDirectHandle(this);
   i::Isolate* i_isolate = i::Isolate::Current();
   return Utils::ToLocal(i::direct_handle(
-      i::EmbedderDataSlot(*data, index).load_tagged(), i_isolate));
-}
-
-void Context::SetEmbedderData(int index, v8::Local<Value> value) {
-  const char* location = "v8::Context::SetEmbedderData()";
-  i::DirectHandle<i::EmbedderDataArray> data =
-      EmbedderDataFor(this, index, true, location);
-  if (data.is_null()) return;
-  auto val = Utils::OpenDirectHandle(*value);
-  i::EmbedderDataSlot::store_tagged(*data, index, *val);
-  DCHECK_EQ(*Utils::OpenDirectHandle(*value),
-            *Utils::OpenDirectHandle(*GetEmbedderData(index)));
+      i::EmbedderDataSlot(*context, index).load_tagged(), i_isolate));
 }
 
 v8::Local<v8::Data> Context::SlowGetEmbedderDataV2(int index) {
   const char* location = "v8::Context::GetEmbedderDataV2()";
-  i::DirectHandle<i::EmbedderDataArray> data =
-      EmbedderDataFor(this, index, false, location);
-  if (data.is_null()) return {};
+  CheckEmbedderDataIndex(index, location);
+  i::DirectHandle<i::NativeContext> context = Utils::OpenDirectHandle(this);
   i::Isolate* i_isolate = i::Isolate::Current();
   return Utils::ToLocal(i::direct_handle(
-      i::EmbedderDataSlot(*data, index).load_tagged(), i_isolate));
-}
-
-void Context::SetEmbedderDataV2(int index, v8::Local<Data> value) {
-  const char* location = "v8::Context::SetEmbedderDataV2()";
-  i::DirectHandle<i::EmbedderDataArray> data =
-      EmbedderDataFor(this, index, true, location);
-  if (data.is_null()) return;
-  auto val = Utils::OpenDirectHandle(*value);
-  i::EmbedderDataSlot::store_tagged(*data, index, *val);
-  DCHECK_EQ(*Utils::OpenDirectHandle(*value),
-            *Utils::OpenDirectHandle(*GetEmbedderDataV2(index)));
+      i::EmbedderDataSlot(*context, index).load_tagged(), i_isolate));
 }
 
 void Context::SetEmbedderDataV3(int index, v8::Local<Data> value) {
   const char* location = "v8::Context::SetEmbedderDataV3()";
-  i::DirectHandle<i::EmbedderDataArray> data =
-      EmbedderDataFor(this, index, false, location);
-  if (data.is_null()) return;
+  CheckEmbedderDataIndex(index, location);
+  i::DirectHandle<i::NativeContext> context = Utils::OpenDirectHandle(this);
   auto val = Utils::OpenDirectHandle(*value);
-  i::EmbedderDataSlot::store_tagged(*data, index, *val);
+  i::EmbedderDataSlot::store_tagged(*context, index, *val);
   DCHECK_EQ(*Utils::OpenDirectHandle(*value),
             *Utils::OpenDirectHandle(*GetEmbedderDataV2(index)));
 }
@@ -1060,14 +1012,13 @@ void Context::SetEmbedderDataV3(int index, v8::Local<Data> value) {
 void* Context::GetAlignedPointerFromEmbedderData(int index,
                                                  EmbedderDataTypeTag tag) {
   const char* location = "v8::Context::GetAlignedPointerFromEmbedderData()";
+  CheckEmbedderDataIndex(index, location);
   i::Isolate* i_isolate = i::Isolate::Current();
   i::HandleScope handle_scope(i_isolate);
-  i::DirectHandle<i::EmbedderDataArray> data =
-      EmbedderDataFor(this, index, false, location);
-  if (data.is_null()) return nullptr;
+  i::DirectHandle<i::NativeContext> context = Utils::OpenDirectHandle(this);
   void* result;
   Utils::ApiCheck(
-      i::EmbedderDataSlot(*data, index)
+      i::EmbedderDataSlot(*context, index)
           .ToAlignedPointer(i_isolate, &result, ToExternalPointerTag(tag)),
       location, "Pointer is not aligned");
   return result;
@@ -1076,63 +1027,37 @@ void* Context::GetAlignedPointerFromEmbedderData(int index,
 void* Context::SlowGetAlignedPointerFromEmbedderData(int index,
                                                      CppHeapPointerTag tag) {
   const char* location = "v8::Context::GetAlignedPointerFromEmbedderData()";
+  CheckEmbedderDataIndex(index, location);
   i::Isolate* i_isolate = i::Isolate::Current();
   i::HandleScope handle_scope(i_isolate);
-  i::DirectHandle<i::EmbedderDataArray> data =
-      EmbedderDataFor(this, index, false, location);
-  if (data.is_null()) return nullptr;
+  i::DirectHandle<i::NativeContext> context = Utils::OpenDirectHandle(this);
   void* result;
-  Utils::ApiCheck(i::EmbedderDataSlot(*data, index)
+  Utils::ApiCheck(i::EmbedderDataSlot(*context, index)
                       .ToAlignedPointer(i_isolate, &result, tag),
                   location, "Pointer is not aligned");
   return result;
 }
 
-void Context::SetAlignedPointerInEmbedderData(int index, void* value,
-                                              EmbedderDataTypeTag tag) {
-  const char* location = "v8::Context::SetAlignedPointerInEmbedderData()";
-  i::Isolate* i_isolate = i::Isolate::Current();
-  i::DirectHandle<i::EmbedderDataArray> data =
-      EmbedderDataFor(this, index, true, location);
-  bool ok = i::EmbedderDataSlot::store_aligned_pointer(
-      i_isolate, data, index, value, ToExternalPointerTag(tag));
-  Utils::ApiCheck(ok, location, "Pointer is not aligned");
-  DCHECK_EQ(value, GetAlignedPointerFromEmbedderData(index, tag));
-}
-
 void Context::SetAlignedPointerInEmbedderDataV2(int index, void* value,
                                                 EmbedderDataTypeTag tag) {
   const char* location = "v8::Context::SetAlignedPointerInEmbedderDataV2()";
+  CheckEmbedderDataIndex(index, location);
   i::Isolate* i_isolate = i::Isolate::Current();
-  i::DirectHandle<i::EmbedderDataArray> data =
-      EmbedderDataFor(this, index, false, location);
-  if (data.is_null()) return;
+  i::DirectHandle<i::NativeContext> context = Utils::OpenDirectHandle(this);
   bool ok = i::EmbedderDataSlot::store_aligned_pointer(
-      i_isolate, data, index, value, ToExternalPointerTag(tag));
+      i_isolate, context, index, value, ToExternalPointerTag(tag));
   Utils::ApiCheck(ok, location, "Pointer is not aligned");
   DCHECK_EQ(value, GetAlignedPointerFromEmbedderData(index, tag));
-}
-
-void Context::SetAlignedPointerInEmbedderDataInternal(int index, void* value,
-                                                      CppHeapPointerTag tag) {
-  const char* location = "v8::Context::SetAlignedPointerInEmbedderData()";
-  i::Isolate* i_isolate = i::Isolate::Current();
-  i::DirectHandle<i::EmbedderDataArray> data =
-      EmbedderDataFor(this, index, true, location);
-  bool ok = i::EmbedderDataSlot(*data, index)
-                .store_aligned_pointer(i_isolate, *data, value, tag);
-  Utils::ApiCheck(ok, location, "Pointer is not aligned");
 }
 
 void Context::SetAlignedPointerInEmbedderDataInternalV2(int index, void* value,
                                                         CppHeapPointerTag tag) {
   const char* location = "v8::Context::SetAlignedPointerInEmbedderDataV2()";
+  CheckEmbedderDataIndex(index, location);
   i::Isolate* i_isolate = i::Isolate::Current();
-  i::DirectHandle<i::EmbedderDataArray> data =
-      EmbedderDataFor(this, index, false, location);
-  if (data.is_null()) return;
-  bool ok = i::EmbedderDataSlot(*data, index)
-                .store_aligned_pointer(i_isolate, *data, value, tag);
+  i::DirectHandle<i::NativeContext> context = Utils::OpenDirectHandle(this);
+  bool ok = i::EmbedderDataSlot(*context, index)
+                .store_aligned_pointer(i_isolate, *context, value, tag);
   Utils::ApiCheck(ok, location, "Pointer is not aligned");
 }
 
@@ -1160,6 +1085,10 @@ void Template::Set(v8::Local<Name> name, v8::Local<Data> value,
   i::ApiNatives::AddDataProperty(i_isolate, templ,
                                  Utils::OpenDirectHandle(*name), value_obj,
                                  static_cast<i::PropertyAttributes>(attribute));
+}
+
+void Template::SetPrivate(v8::Local<Private> name, v8::Local<Data> value) {
+  Set(Local<Name>::Cast(name), value, v8::DontEnum);
 }
 
 void Template::SetPrivate(v8::Local<Private> name, v8::Local<Data> value,
@@ -1440,12 +1369,10 @@ void FunctionTemplate::SetCallHandler(
 
 namespace {
 
-template <typename Getter, typename Setter>
-i::DirectHandle<i::AccessorInfo> MakeAccessorInfo(i::Isolate* i_isolate,
-                                                  v8::Local<Name> name,
-                                                  Getter getter, Setter setter,
-                                                  v8::Local<Data> data,
-                                                  bool replace_on_access) {
+i::DirectHandle<i::AccessorInfo> MakeAccessorInfo(
+    i::Isolate* i_isolate, v8::Local<Name> name,
+    AccessorNameGetterCallback getter, AccessorNameSetterCallback setter,
+    v8::Local<Data> data, bool replace_on_access) {
   i::DirectHandle<i::AccessorInfo> obj =
       i_isolate->factory()->NewAccessorInfo();
   obj->set_getter(i_isolate, reinterpret_cast<i::Address>(getter));
@@ -1587,10 +1514,11 @@ i::DirectHandle<i::FunctionTemplateInfo> EnsureConstructor(
   return constructor;
 }
 
-template <typename Getter, typename Setter, typename Data, typename Template>
 void TemplateSetAccessor(Template* template_obj, v8::Local<Name> name,
-                         Getter getter, Setter setter, Data data,
-                         PropertyAttribute attribute, bool replace_on_access,
+                         AccessorNameGetterCallback getter,
+                         AccessorNameSetterCallback setter,
+                         v8::Local<Data> data, PropertyAttribute attribute,
+                         bool replace_on_access,
                          SideEffectType getter_side_effect_type,
                          SideEffectType setter_side_effect_type) {
   auto info = Utils::OpenDirectHandle(template_obj);
@@ -1613,7 +1541,7 @@ void TemplateSetAccessor(Template* template_obj, v8::Local<Name> name,
 
 void Template::SetNativeDataProperty(v8::Local<Name> name,
                                      AccessorNameGetterCallback getter,
-                                     AccessorNameSetterCallbackV2 setter,
+                                     AccessorNameSetterCallback setter,
                                      v8::Local<Data> data,
                                      PropertyAttribute attribute,
                                      SideEffectType getter_side_effect_type,
@@ -1628,9 +1556,8 @@ void Template::SetLazyDataProperty(v8::Local<Name> name,
                                    PropertyAttribute attribute,
                                    SideEffectType getter_side_effect_type,
                                    SideEffectType setter_side_effect_type) {
-  TemplateSetAccessor(
-      this, name, getter, static_cast<AccessorNameSetterCallbackV2>(nullptr),
-      data, attribute, true, getter_side_effect_type, setter_side_effect_type);
+  TemplateSetAccessor(this, name, getter, nullptr, data, attribute, true,
+                      getter_side_effect_type, setter_side_effect_type);
 }
 
 void Template::SetIntrinsicDataProperty(Local<Name> name, Intrinsic intrinsic,
@@ -2838,9 +2765,8 @@ V8_WARN_UNUSED_RESULT MaybeLocal<Function> ScriptCompiler::CompileFunction(
          options == CompileOptions::kEagerCompile ||
          options == CompileOptions::kNoCompileOptions);
 
-  i::DirectHandle<i::Context> context = Utils::OpenDirectHandle(*v8_context);
-
-  DCHECK(IsNativeContext(*context));
+  i::DirectHandle<i::NativeContext> context =
+      Utils::OpenDirectHandle(*v8_context);
 
   i::Handle<i::FixedArray> arguments_list =
       i_isolate->factory()->NewFixedArray(static_cast<int>(arguments_count));
@@ -2850,18 +2776,13 @@ V8_WARN_UNUSED_RESULT MaybeLocal<Function> ScriptCompiler::CompileFunction(
     arguments_list->set(i, *argument);
   }
 
+  i::DirectHandleVector<i::JSReceiver> extensions(i_isolate,
+                                                  context_extension_count);
   for (size_t i = 0; i < context_extension_count; ++i) {
     i::DirectHandle<i::JSReceiver> extension =
         Utils::OpenDirectHandle(*context_extensions[i]);
     if (!IsJSObject(*extension)) return {};
-    context = i_isolate->factory()->NewWithContext(
-        context,
-        i::ScopeInfo::CreateForWithScope(
-            i_isolate,
-            IsNativeContext(*context)
-                ? i::Handle<i::ScopeInfo>::null()
-                : i::Handle<i::ScopeInfo>(context->scope_info(), i_isolate)),
-        extension);
+    extensions[i] = extension;
   }
 
   i::ScriptDetails script_details = GetScriptDetails(
@@ -2869,6 +2790,8 @@ V8_WARN_UNUSED_RESULT MaybeLocal<Function> ScriptCompiler::CompileFunction(
       source->resource_column_offset, source->source_map_url,
       source->host_defined_options, source->resource_options);
   script_details.wrapped_arguments = arguments_list;
+  script_details.context_extension_count =
+      static_cast<uint32_t>(context_extension_count);
 
   std::unique_ptr<i::AlignedCachedData> cached_data;
   if (options & kConsumeCodeCache) {
@@ -2882,7 +2805,8 @@ V8_WARN_UNUSED_RESULT MaybeLocal<Function> ScriptCompiler::CompileFunction(
   bool has_exception =
       !i::Compiler::GetWrappedFunction(
            i_isolate, Utils::OpenHandle(*source->source_string), context,
-           script_details, cached_data.get(), options, no_cache_reason)
+           base::VectorOf(extensions), script_details, cached_data.get(),
+           options, no_cache_reason)
            .ToHandle(&result);
   if (options & kConsumeCodeCache) {
     source->cached_data->rejected = cached_data->rejected();
@@ -3450,12 +3374,33 @@ MaybeLocal<String> Message::GetSourceLine(Local<Context> context) const {
   return handle_scope.Escape(Utils::ToLocal(self->GetSourceLine()));
 }
 
+void Message::PrintCurrentStackTrace(Isolate* v8_isolate, std::ostream& out) {
+  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(v8_isolate);
+  EnterV8NoScriptNoExceptionScope api_scope(i_isolate);
+  i_isolate->PrintCurrentStackTrace(out);
+}
+
+void Message::PrintCurrentStackTrace(Isolate* v8_isolate, std::ostream& out,
+                                     std::nullptr_t) {
+  PrintCurrentStackTrace(v8_isolate, out);
+}
+
 void Message::PrintCurrentStackTrace(
     Isolate* v8_isolate, std::ostream& out,
     PrintCurrentStackTraceFilterCallback should_include_frame_callback) {
   i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(v8_isolate);
   EnterV8NoScriptNoExceptionScope api_scope(i_isolate);
   i_isolate->PrintCurrentStackTrace(out, should_include_frame_callback);
+}
+
+void Message::PrintCurrentStackTrace(
+    Isolate* v8_isolate, std::ostream& out,
+    PrintCurrentStackTraceWithOriginFilterCallback
+        should_include_frame_callback) {
+  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(v8_isolate);
+  EnterV8NoScriptNoExceptionScope api_scope(i_isolate);
+  i_isolate->PrintCurrentStackTrace(out, nullptr,
+                                    should_include_frame_callback);
 }
 
 // --- S t a c k T r a c e ---
@@ -4935,14 +4880,17 @@ Maybe<bool> v8::Object::DefineOwnProperty(v8::Local<v8::Context> context,
   desc.set_value(i::Cast<i::JSAny>(value_obj));
 
   if (i::IsJSObject(*self)) {
-    // If it's not a JSProxy, i::JSReceiver::DefineOwnProperty should never run
-    // a script.
-    EnterV8NoScriptScope<> api_scope{i_isolate, context,
-                                     RCCId::kAPI_Object_DefineOwnProperty};
-    return i::JSReceiver::DefineOwnProperty(i_isolate, self, key_obj, &desc,
-                                            Just(i::kDontThrow));
+    i::DirectHandle<i::JSObject> js_obj = i::Cast<i::JSObject>(self);
+    if (!js_obj->HasNamedInterceptor() && !js_obj->HasIndexedInterceptor()) {
+      // A plain JSObject without interceptors does not run script in
+      // i::JSReceiver::DefineOwnProperty.
+      EnterV8NoScriptScope<> api_scope{i_isolate, context,
+                                       RCCId::kAPI_Object_DefineOwnProperty};
+      return i::JSReceiver::DefineOwnProperty(i_isolate, self, key_obj, &desc,
+                                              Just(i::kDontThrow));
+    }
   }
-  // JSProxy or WasmObject or other non-JSObject.
+  // JSObject with interceptors, JSProxy, WasmObject, or other non-JSObject.
   EnterV8Scope<> api_scope{i_isolate, context,
                            RCCId::kAPI_Object_DefineOwnProperty};
   // Even though we said kDontThrow, there might be accessors that do throw.
@@ -5141,7 +5089,17 @@ Maybe<bool> SetPrototypeImpl(v8::Object* this_, Local<Context> context,
     // Convert Just(false) to Just(true).
     return Just(true);
   }
-  // Wasm object or other kind of special object not supported here.
+#if V8_ENABLE_WEBASSEMBLY
+  if (i::IsWasmObject(*self)) {
+    EnterV8NoScriptNoExceptionScope api_scope(i_isolate);
+    auto result = i::JSReceiver::SetPrototype(i_isolate, self, value_obj,
+                                              from_javascript, i::kDontThrow);
+    // Convert Just(false) to Nothing.
+    if (!result.FromJust()) return {};
+    return result;
+  }
+#endif  // V8_ENABLE_WEBASSEMBLY
+  // Other kind of special object not supported here.
   return {};
 }
 
@@ -5315,14 +5273,12 @@ Maybe<bool> v8::Object::Has(Local<Context> context, uint32_t index) {
   return i::JSReceiver::HasElement(i_isolate, self, index);
 }
 
-template <typename Getter, typename Setter, typename Data>
-static Maybe<bool> ObjectSetAccessor(Local<Context> context, Object* self,
-                                     Local<Name> name, Getter getter,
-                                     Setter setter, Data data,
-                                     PropertyAttribute attributes,
-                                     bool replace_on_access,
-                                     SideEffectType getter_side_effect_type,
-                                     SideEffectType setter_side_effect_type) {
+static Maybe<bool> ObjectSetAccessor(
+    Local<Context> context, Object* self, Local<Name> name,
+    AccessorNameGetterCallback getter, AccessorNameSetterCallback setter,
+    Local<Data> data, PropertyAttribute attributes, bool replace_on_access,
+    SideEffectType getter_side_effect_type,
+    SideEffectType setter_side_effect_type) {
   auto i_isolate = i::Isolate::Current();
   EnterV8NoScriptScope<> api_scope{i_isolate, context,
                                    RCCId::kAPI_Object_SetAccessor};
@@ -5380,7 +5336,7 @@ void Object::SetAccessorProperty(Local<Name> name, Local<Function> getter,
 
 Maybe<bool> Object::SetNativeDataProperty(
     v8::Local<v8::Context> context, v8::Local<Name> name,
-    AccessorNameGetterCallback getter, AccessorNameSetterCallbackV2 setter,
+    AccessorNameGetterCallback getter, AccessorNameSetterCallback setter,
     v8::Local<Data> data, PropertyAttribute attributes,
     SideEffectType getter_side_effect_type,
     SideEffectType setter_side_effect_type) {
@@ -5394,9 +5350,8 @@ Maybe<bool> Object::SetLazyDataProperty(
     AccessorNameGetterCallback getter, v8::Local<Data> data,
     PropertyAttribute attributes, SideEffectType getter_side_effect_type,
     SideEffectType setter_side_effect_type) {
-  return ObjectSetAccessor(context, this, name, getter,
-                           static_cast<AccessorNameSetterCallbackV2>(nullptr),
-                           data, attributes, true, getter_side_effect_type,
+  return ObjectSetAccessor(context, this, name, getter, nullptr, data,
+                           attributes, true, getter_side_effect_type,
                            setter_side_effect_type);
 }
 
@@ -5631,8 +5586,7 @@ V8_INLINE void* GetAlignedPointerFromEmbedderDataInCreationContextImpl(
     native_context = context->native_context();
   }
 
-  // The code below mostly mimics Context::GetAlignedPointerFromEmbedderData()
-  // but it doesn't try to expand the EmbedderDataArray instance.
+  // The code below mimics Context::GetAlignedPointerFromEmbedderData().
   i::DisallowGarbageCollection no_gc;
 
   // This macro requires a real Isolate while |i_isolate_for_sandbox| might be
@@ -5640,20 +5594,16 @@ V8_INLINE void* GetAlignedPointerFromEmbedderDataInCreationContextImpl(
   i::DisallowJavascriptExecutionDebugOnly no_execution;
   i::DisallowExceptionsDebugOnly no_exceptions;
 
-  // TODO(ishell): remove cast once embedder_data slot has a proper type.
-  i::Tagged<i::EmbedderDataArray> data =
-      i::Cast<i::EmbedderDataArray>(native_context->embedder_data());
-  if (V8_LIKELY(static_cast<unsigned>(index) <
-                static_cast<unsigned>(data->length()))) {
+  if (V8_LIKELY(static_cast<unsigned>(index) < V8_EMBEDDER_DATA_ARRAY_SIZE)) {
     void* result;
-    Utils::ApiCheck(i::EmbedderDataSlot(data, index)
+    Utils::ApiCheck(i::EmbedderDataSlot(native_context, index)
                         .ToAlignedPointer(i_isolate, &result, tag),
                     location, "Pointer is not aligned");
     return result;
   }
   // Bad index, report an API error.
   Utils::ApiCheck(index >= 0, location, "Negative index");
-  Utils::ApiCheck(index < i::kEmbedderDataArrayMaxLength, location,
+  Utils::ApiCheck(index < V8_EMBEDDER_DATA_ARRAY_SIZE, location,
                   "Index too large");
   return nullptr;
 }
@@ -5892,6 +5842,20 @@ ScriptOrigin Function::GetScriptOrigin() const {
   return v8::ScriptOrigin(Local<Value>());
 }
 
+Local<Value> Function::GetScriptName() const {
+  auto self = Utils::OpenDirectHandle(this);
+  i::Isolate* i_isolate = i::Isolate::Current();
+  if (!IsJSFunction(*self)) {
+    return ToApiHandle<Primitive>(i_isolate->factory()->undefined_value());
+  }
+  auto func = i::Cast<i::JSFunction>(self);
+  if (i::Tagged<i::Script> script;
+      i::TryCast<i::Script>(func->shared()->script(), &script)) {
+    return Utils::ToLocal(i::direct_handle(script->name(), i_isolate));
+  }
+  return ToApiHandle<Primitive>(i_isolate->factory()->undefined_value());
+}
+
 const int Function::kLineOffsetNotFound = -1;
 
 int Function::GetScriptLineNumber() const {
@@ -5934,8 +5898,9 @@ Location Function::GetScriptLocation() const {
   if (i::IsScript(shared->script())) {
     i::DirectHandle<i::Script> script(i::Cast<i::Script>(shared->script()),
                                       i::Isolate::Current());
-    return {i::Script::GetLineNumber(script, shared->StartPosition()),
-            i::Script::GetColumnNumber(script, shared->StartPosition())};
+    i::Script::PositionInfo info;
+    i::Script::GetPositionInfo(script, shared->StartPosition(), &info);
+    return {info.line, info.column};
   }
   return {-1, -1};
 }
@@ -6144,54 +6109,19 @@ size_t String::WriteUtf8(Isolate* v8_isolate, char* buffer, size_t capacity,
                               processed_characters_return);
 }
 
-namespace {
-
-bool HasExternalStringResource(i::Tagged<i::String> string) {
-  return i::StringShape(string).IsExternal() ||
-         string->HasExternalForwardingIndex(kAcquireLoad);
-}
-
-v8::String::ExternalStringResourceBase* GetExternalResourceFromForwardingTable(
-    i::Tagged<i::String> string, uint32_t raw_hash, bool* is_one_byte) {
-  DCHECK(i::String::IsExternalForwardingIndex(raw_hash));
-  const int index = i::String::ForwardingIndexValueBits::decode(raw_hash);
-  // Note that with a shared heap the main and worker isolates all share the
-  // same forwarding table.
-  auto resource =
-      i::Isolate::Current()->string_forwarding_table()->GetExternalResource(
-          index, is_one_byte);
-  DCHECK_NOT_NULL(resource);
-  return resource;
-}
-
-}  // namespace
-
 bool v8::String::IsExternal() const {
-  return HasExternalStringResource(*Utils::OpenDirectHandle(this));
+  auto str = Utils::OpenDirectHandle(this);
+  return i::StringShape(*str).IsExternal();
 }
 
 bool v8::String::IsExternalTwoByte() const {
   auto str = Utils::OpenDirectHandle(this);
-  if (i::StringShape(*str).IsExternalTwoByte()) return true;
-  uint32_t raw_hash_field = str->raw_hash_field(kAcquireLoad);
-  if (i::String::IsExternalForwardingIndex(raw_hash_field)) {
-    bool is_one_byte;
-    GetExternalResourceFromForwardingTable(*str, raw_hash_field, &is_one_byte);
-    return !is_one_byte;
-  }
-  return false;
+  return i::StringShape(*str).IsExternalTwoByte();
 }
 
 bool v8::String::IsExternalOneByte() const {
   auto str = Utils::OpenDirectHandle(this);
-  if (i::StringShape(*str).IsExternalOneByte()) return true;
-  uint32_t raw_hash_field = str->raw_hash_field(kAcquireLoad);
-  if (i::String::IsExternalForwardingIndex(raw_hash_field)) {
-    bool is_one_byte;
-    GetExternalResourceFromForwardingTable(*str, raw_hash_field, &is_one_byte);
-    return is_one_byte;
-  }
-  return false;
+  return i::StringShape(*str).IsExternalOneByte();
 }
 
 Local<v8::String> v8::String::InternalizeString(Isolate* v8_isolate) {
@@ -6211,34 +6141,17 @@ void v8::String::VerifyExternalStringResourceBase(
     Encoding encoding) const {
   i::DisallowGarbageCollection no_gc;
   i::Tagged<i::String> str = *Utils::OpenDirectHandle(this);
-  const v8::String::ExternalStringResourceBase* expected;
-  Encoding expectedEncoding;
 
   if (i::IsThinString(str)) {
     str = i::Cast<i::ThinString>(str)->actual();
   }
 
-  if (i::StringShape(str).IsExternalOneByte()) {
-    const void* resource = i::Cast<i::ExternalOneByteString>(str)->resource();
-    expected = reinterpret_cast<const ExternalStringResourceBase*>(resource);
-    expectedEncoding = ONE_BYTE_ENCODING;
-  } else if (i::StringShape(str).IsExternalTwoByte()) {
-    const void* resource = i::Cast<i::ExternalTwoByteString>(str)->resource();
-    expected = reinterpret_cast<const ExternalStringResourceBase*>(resource);
-    expectedEncoding = TWO_BYTE_ENCODING;
-  } else {
-    uint32_t raw_hash_field = str->raw_hash_field(kAcquireLoad);
-    if (i::String::IsExternalForwardingIndex(raw_hash_field)) {
-      bool is_one_byte;
-      expected = GetExternalResourceFromForwardingTable(str, raw_hash_field,
-                                                        &is_one_byte);
-      expectedEncoding = is_one_byte ? ONE_BYTE_ENCODING : TWO_BYTE_ENCODING;
-    } else {
-      expected = nullptr;
-      expectedEncoding = str->IsOneByteRepresentation() ? ONE_BYTE_ENCODING
-                                                        : TWO_BYTE_ENCODING;
-    }
-  }
+  const ExternalStringResourceBase* expected =
+      i::IsExternalString(str)
+          ? i::Cast<i::ExternalString>(str)->resource(i::Isolate::Current())
+          : nullptr;
+  Encoding expectedEncoding =
+      str->IsOneByteRepresentation() ? ONE_BYTE_ENCODING : TWO_BYTE_ENCODING;
   CHECK_EQ(expected, value);
   CHECK_EQ(expectedEncoding, encoding);
 }
@@ -6276,18 +6189,8 @@ String::ExternalStringResourceBase* String::GetExternalStringResourceBaseSlow(
              i::Internals::kStringRepresentationAndEncodingMask;
   *encoding_out =
       static_cast<Encoding>(type & i::Internals::kStringEncodingMask);
-  if (i::StringShape(str).IsExternalOneByte() ||
-      i::StringShape(str).IsExternalTwoByte()) {
+  if (i::StringShape(str).IsExternal()) {
     resource = i::Cast<i::ExternalString>(str)->resource(i::Isolate::Current());
-  } else {
-    uint32_t raw_hash_field = str->raw_hash_field();
-    if (i::String::IsExternalForwardingIndex(raw_hash_field)) {
-      bool is_one_byte;
-      resource = GetExternalResourceFromForwardingTable(str, raw_hash_field,
-                                                        &is_one_byte);
-      *encoding_out = is_one_byte ? Encoding::ONE_BYTE_ENCODING
-                                  : Encoding::TWO_BYTE_ENCODING;
-    }
   }
   return resource;
 }
@@ -7946,7 +7849,7 @@ bool v8::String::MakeExternal(Isolate* isolate,
   CHECK(resource && resource->data());
 
   bool result = i::String::MakeExternal(i_isolate, obj, resource);
-  DCHECK_IMPLIES(result, HasExternalStringResource(*obj));
+  DCHECK_IMPLIES(result, i::IsExternalString(*obj));
   return result;
 }
 
@@ -7974,7 +7877,7 @@ bool v8::String::MakeExternal(
   CHECK(resource && resource->data());
 
   bool result = i::String::MakeExternal(i_isolate, obj, resource);
-  DCHECK_IMPLIES(result, HasExternalStringResource(*obj));
+  DCHECK_IMPLIES(result, i::IsExternalString(*obj));
   return result;
 }
 
@@ -8329,15 +8232,8 @@ v8::RegExp::Flags v8::RegExp::GetFlags() const {
   return RegExp::Flags(static_cast<int>(obj->flags()));
 }
 
-MaybeLocal<v8::Object> v8::RegExp::Exec(Local<Context> context,
-                                        Local<v8::String> subject) {
-  Local<Value> result;
-  if (!ExecV2(context, subject).ToLocal(&result)) return {};
-  return result.UnsafeAs<Object>();
-}
-
-MaybeLocal<v8::Value> v8::RegExp::ExecV2(Local<Context> context,
-                                         Local<v8::String> subject) {
+MaybeLocal<v8::Value> v8::RegExp::Exec(Local<Context> context,
+                                       Local<v8::String> subject) {
   PrepareForExecutionScope api_scope{context, RCCId::kAPI_RegExp_Exec};
 
   i::Isolate* i_isolate = api_scope.i_isolate();
@@ -8533,7 +8429,7 @@ FastIterateResult FastIterateArray(DirectHandle<JSArray> array,
         sorted.reserve(dict->NumberOfElements());
         for (InternalIndex i : dict->IterateEntries()) {
           Tagged<Object> key = dict->KeyAt(i);
-          if (!dict->IsKey(roots, key)) continue;
+          if (!NumberDictionary::IsKey(roots, key)) continue;
           uint32_t index =
               static_cast<uint32_t>(Object::NumberValue(Cast<Number>(key)));
           sorted.push_back({index, i});
@@ -9116,9 +9012,7 @@ OwnedBuffer CompiledWasmModule::Serialize() {
   if (!wasm_serializer.SerializeNativeModule(buffer.as_span())) {
     return {};
   }
-  START_ALLOW_USE_DEPRECATED()
   return {buffer.ReleaseData(), buffer_size};
-  END_ALLOW_USE_DEPRECATED()
 #else
   UNREACHABLE();
 #endif  // V8_ENABLE_WEBASSEMBLY
@@ -9131,10 +9025,6 @@ std::span<const uint8_t> CompiledWasmModule::GetWireBytesRef() {
 #else
   UNREACHABLE();
 #endif  // V8_ENABLE_WEBASSEMBLY
-}
-
-Local<ArrayBuffer> v8::WasmMemoryObject::Buffer() {
-  return GetBuffer().UnsafeAs<ArrayBuffer>();
 }
 
 Local<ArrayBufferBase> v8::WasmMemoryObject::GetBuffer() {
@@ -9295,6 +9185,7 @@ bool v8::ArrayBufferBase::IsShared() const {
 }
 
 bool v8::ArrayBufferBase::IsDetachable() const {
+  if (IsImmutable()) return false;
   return Utils::OpenDirectHandle(this)->is_detachable();
 }
 
@@ -9337,6 +9228,7 @@ std::shared_ptr<i::BackingStore> ToInternal(
 Maybe<bool> v8::ArrayBuffer::Detach(v8::Local<v8::Value> key) {
   auto obj = Utils::OpenDirectHandle(this);
   i::Isolate* i_isolate = i::Isolate::Current();
+  DCHECK(i::AllowJavascriptExecution::IsAllowed(i_isolate));
   Utils::ApiCheck(obj->is_detachable(), "v8::ArrayBuffer::Detach",
                   "Only detachable ArrayBuffers can be detached");
   Local<Context> context =
@@ -9575,10 +9467,6 @@ Local<ArrayBuffer> v8::ArrayBuffer::NewNode(
   return Utils::ToLocalUnshared(obj);
 }
 
-Local<ArrayBuffer> v8::ArrayBufferView::Buffer() {
-  return GetBuffer().UnsafeAs<ArrayBuffer>();
-}
-
 Local<ArrayBufferBase> v8::ArrayBufferView::GetBuffer() {
   auto obj = Utils::OpenDirectHandle(this);
   i::Isolate* i_isolate = i::Isolate::Current();
@@ -9596,7 +9484,11 @@ Local<ArrayBufferBase> v8::ArrayBufferView::GetBuffer() {
         i::Cast<i::JSArrayBuffer>(data_view->buffer()), i_isolate));
   } else {
     DCHECK(IsJSTypedArray(*obj));
-    return Utils::ToLocal(i::Cast<i::JSTypedArray>(*obj)->GetBuffer(i_isolate));
+    i::DirectHandle<i::JSTypedArray> typed_array =
+        i::Cast<i::JSTypedArray>(obj);
+    DCHECK_IMPLIES(typed_array->is_on_heap(),
+                   i::AllowJavascriptExecution::IsAllowed(i_isolate));
+    return Utils::ToLocal(typed_array->GetBuffer(i_isolate));
   }
 }
 
@@ -9721,6 +9613,24 @@ static_assert(v8::TypedArray::kMaxByteLength == i::JSTypedArray::kMaxByteLength,
 
 TYPED_ARRAYS_BASE(TYPED_ARRAY_NEW)
 #undef TYPED_ARRAY_NEW
+
+MaybeLocal<Uint8Array> Uint8Array::MaybeNew(Isolate* v8_isolate,
+                                            std::span<const uint8_t> data) {
+  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(v8_isolate);
+  ApiRuntimeCallStatsScope rcs_scope(i_isolate, RCCId::kAPI_Uint8Array_New);
+  EnterV8NoScriptNoExceptionScope api_scope(i_isolate);
+  if (data.size() > kMaxLength) {
+    return {};
+  }
+  i::DirectHandle<i::JSTypedArray> obj;
+  if (!i_isolate->factory()
+           ->NewJSTypedArrayWithData(i::kExternalUint8Array, data.data(),
+                                     data.size())
+           .ToHandle(&obj)) {
+    return {};
+  }
+  return Utils::ToLocalUint8Array(obj);
+}
 
 // TODO(v8:11111): Support creating length tracking DataViews via the API.
 Local<DataView> DataView::New(Local<ArrayBufferBase> array_buffer,
@@ -10884,8 +10794,13 @@ void Isolate::RemoveCallCompletedCallback(CallCompletedCallback callback) {
 }
 
 void Isolate::SetPromiseHook(PromiseHook hook) {
+#ifdef V8_ENABLE_PROMISE_HOOKS
   i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(this);
   i_isolate->SetPromiseHook(hook);
+#else
+  Utils::ApiCheck(hook == nullptr, "v8::Isolate::SetPromiseHook",
+                  "V8 was compiled without Promise hooks");
+#endif
 }
 
 void Isolate::SetPromiseRejectCallback(PromiseRejectCallback callback) {
@@ -11185,12 +11100,8 @@ CALLBACK_SETTER(AllowWasmCodeGenerationCallback,
                 AllowWasmCodeGenerationCallback, allow_wasm_code_gen_callback)
 
 CALLBACK_SETTER(WasmModuleCallback, WasmModuleCallback, wasm_module_callback)
-CALLBACK_SETTER(WasmModuleCallback, ExtensionCallback,
-                deprecated_wasm_module_callback)
 CALLBACK_SETTER(WasmInstanceCallback, WasmInstanceCallback,
                 wasm_instance_callback)
-CALLBACK_SETTER(WasmInstanceCallback, ExtensionCallback,
-                deprecated_wasm_instance_callback)
 
 CALLBACK_SETTER(WasmStreamingCallback, WasmStreamingCallback,
                 wasm_streaming_callback)
@@ -12194,6 +12105,7 @@ void HeapProfiler::QueryObjects(Local<Context> v8_context,
   i::Isolate* isolate = i::Isolate::Current();
   i::HeapProfiler* profiler = reinterpret_cast<i::HeapProfiler*>(this);
   DCHECK_EQ(isolate, profiler->isolate());
+  DCHECK(i::AllowJavascriptExecution::IsAllowed(isolate));
   EnterV8NoScriptNoExceptionScope api_scope(isolate);
   profiler->QueryObjects(Utils::OpenDirectHandle(*v8_context), predicate,
                          objects);
@@ -12374,7 +12286,7 @@ const CTypeInfo& CFunctionInfo::ArgumentInfo(unsigned int index) const {
 }
 
 namespace api_internal {
-V8_EXPORT v8::Local<v8::Data> GetFunctionTemplateDataV2(
+V8_EXPORT v8::Local<v8::Data> GetFunctionTemplateData(
     v8::Isolate* isolate, v8::Local<v8::Data> raw_target) {
   i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(isolate);
   i::DirectHandle<i::Object> target = Utils::OpenDirectHandle(*raw_target);
@@ -12391,7 +12303,7 @@ V8_EXPORT v8::Local<v8::Data> GetFunctionTemplateDataV2(
           shared->api_func_data()->callback_data(kAcquireLoad), i_isolate));
     }
   }
-  Utils::ApiCheck(false, "api_internal::GetFunctionTemplateDataV2",
+  Utils::ApiCheck(false, "api_internal::GetFunctionTemplateData",
                   "Target function is not an Api function");
   UNREACHABLE();
 }
@@ -12548,11 +12460,11 @@ v8::Intercepted InvokeNamedInterceptorSetterCallback(
   i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(info.GetIsolate());
   RCS_SCOPE(i_isolate, RuntimeCallCounterId::kNamedSetterCallback);
 
-  v8::NamedPropertySetterCallbackV2 setter;
+  v8::NamedPropertySetterCallback setter;
   {
     DirectHandle<InterceptorInfo> interceptor_info =
         PropertyCallbackArguments::GetInterceptorInfo(info);
-    setter = reinterpret_cast<v8::NamedPropertySetterCallbackV2>(
+    setter = reinterpret_cast<v8::NamedPropertySetterCallback>(
         interceptor_info->named_setter(i_isolate));
 
     if (i_isolate->should_check_side_effects() &&
@@ -12709,7 +12621,7 @@ bool ValidateFunctionCallbackInfo(const FunctionCallbackInfo<T>& info) {
   CHECK_EQ(i_isolate, Isolate::Current());
   CHECK(!i_isolate->GetIncumbentContext().is_null());
   CHECK(info.This()->IsObject());
-  CHECK(!info.DataV2().IsEmpty());
+  CHECK(!info.Data().IsEmpty());
   CHECK(info.GetReturnValue().Get()->IsValue());
   return true;
 }
@@ -12726,7 +12638,7 @@ bool ValidatePropertyCallbackInfo(const PropertyCallbackInfo<T>& info) {
         *i::PropertyCallbackArguments::GetPropertyName(info);
     CHECK(i::IsName(name));
   }
-  CHECK(info.DataV2()->IsValue());
+  CHECK(info.Data()->IsValue());
   USE(info.ShouldThrowOnError());
   if (!std::is_same_v<T, void>) {
     CHECK(info.GetReturnValue().Get()->IsValue());

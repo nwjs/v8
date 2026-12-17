@@ -58,6 +58,7 @@
 
 #include "src/base/bits.h"
 #include "src/base/overflowing-math.h"
+#include "src/base/platform/yield-processor.h"
 #include "src/base/unique-array.h"
 #include "src/base/vector.h"
 #include "src/codegen/assembler-inl.h"
@@ -1739,15 +1740,29 @@ class RiscvDebugger {
   bool GetValue(const char* desc, sreg_t* value);
 };
 
-#define UNSUPPORTED()                                                  \
-  std::array<char, 256> buffer;                                        \
-  disasm::NameConverter converter;                                     \
-  disasm::Disassembler dasm(converter);                                \
-  dasm.InstructionDecode(buffer, reinterpret_cast<uint8_t*>(&instr_)); \
-  printf("Sim: Unsupported inst. Func:%s Line:%d PC:0x%" REGIx_FORMAT, \
-         __FUNCTION__, __LINE__, get_pc());                            \
-  PrintF(" %-44s\n", buffer.data());                                   \
+namespace {
+
+// Out of line, so that the decoders that end in UNSUPPORTED() don't each set
+// up and check a stack protector for the disassembly buffer on every
+// instruction they simulate.
+[[noreturn]] V8_NOINLINE void UnsupportedInstruction(const char* function,
+                                                     int line, sreg_t pc,
+                                                     uint8_t* instr) {
+  std::array<char, 256> buffer;
+  disasm::NameConverter converter;
+  disasm::Disassembler dasm(converter);
+  dasm.InstructionDecode(buffer, instr);
+  printf("Sim: Unsupported inst. Func:%s Line:%d PC:0x%" REGIx_FORMAT, function,
+         line, pc);
+  PrintF(" %-44s\n", buffer.data());
   base::OS::Abort();
+}
+
+}  // namespace
+
+#define UNSUPPORTED()                                      \
+  UnsupportedInstruction(__FUNCTION__, __LINE__, get_pc(), \
+                         reinterpret_cast<uint8_t*>(&instr_))
 
 sreg_t RiscvDebugger::GetRegisterValue(int regnum) {
   if (regnum == kNumSimuRegisters) {
@@ -2343,6 +2358,8 @@ void RiscvDebugger::Debug() {
       }
     }
   }
+  // The commands may have set breakpoints, a watch or tracing.
+  sim_->UpdateInstructionChecks();
 
 #undef COMMAND_SIZE
 #undef ARG_SIZE
@@ -4511,9 +4528,11 @@ void Simulator::AtomicMemoryHelper(sreg_t rs1, T value, OP f,
 
   local_monitor_.NotifyLoad();
 
+  // ReadMem makes the checks any load makes. The read-modify-write itself
+  // is a compare-and-swap loop on the host, so that a store from another
+  // simulator thread cannot land between the read and the write and be
+  // lost.
   T data = ReadMem<T>(address, instr);
-
-  T result = f(data, value);
 
   {
     GlobalMonitor::SimulatorMutex lock_guard(global_monitor_);
@@ -4521,7 +4540,13 @@ void Simulator::AtomicMemoryHelper(sreg_t rs1, T value, OP f,
     global_monitor_->NotifyStore_Locked(&global_monitor_thread_);
   }
 
-  WriteMem<T>(address, result, instr);
+  std::atomic_ref<T> location(*reinterpret_cast<T*>(address));
+  T result = f(data, value);
+  while (!location.compare_exchange_weak(data, result,
+                                         std::memory_order_relaxed)) {
+    result = f(data, value);
+  }
+  TraceMemWr(address, result);
 
   if (instr->AqValue()) {
     // Approximate load-acquire by issuing a full barrier after the AMO. It must
@@ -6286,6 +6311,10 @@ void Simulator::DecodeRVIType() {
     }
 #endif /*V8_TARGET_ARCH_RISCV64*/
     case RO_FENCE: {
+      if (instr_.InstructionBits() == kPauseInstr) {
+        YIELD_PROCESSOR;
+        break;
+      }
       // The simulator executes simulated threads on different host threads, so
       // a guest fence must translate into a host memory barrier. Otherwise
       // simulated memory accesses are not ordered and concurrent programs such
@@ -9414,26 +9443,9 @@ void Simulator::DecodeVType() {
 }
 #endif
 
-// Executes the current instruction.
-void Simulator::InstructionDecode(Instruction* instr) {
-  if (v8_flags.check_icache) {
-    CheckICache(i_cache(), instr);
-  }
+// Executes the current instruction, without the debugging checks.
+V8_INLINE void Simulator::DecodeInstruction(Instruction* instr) {
   pc_modified_ = false;
-
-  std::array<char, 256> buffer;
-  const bool can_trace = InstructionTracingEnabled() || v8_flags.debug_sim;
-
-  if (can_trace) {
-    base::SNPrintF(trace_buf_, " ");
-    disasm::NameConverter converter;
-    disasm::Disassembler dasm(converter);
-    // Use a reasonably large buffer.
-    dasm.InstructionDecode(buffer, reinterpret_cast<uint8_t*>(instr));
-
-    // PrintF("EXECUTING  0x%08" PRIxPTR "   %-44s\n",
-    //        reinterpret_cast<intptr_t>(instr), buffer.data());
-  }
 #ifdef CAN_USE_RVV_INSTRUCTIONS
   set_vill_ignore(false);
 #endif
@@ -9501,14 +9513,36 @@ void Simulator::InstructionDecode(Instruction* instr) {
       UNSUPPORTED();
   }
 
-  if (can_trace && InstructionTracingEnabled()) {
-    PrintF("  0x%012" PRIxPTR "      %-44s\t%s\n",
-           reinterpret_cast<intptr_t>(instr), buffer.data(), trace_buf_.data());
-  }
-
   if (!pc_modified_) {
     set_register(pc,
                  reinterpret_cast<sreg_t>(instr) + instr->InstructionSize());
+  }
+}
+
+// Executes the current instruction.
+void Simulator::InstructionDecode(Instruction* instr) {
+  if (v8_flags.check_icache) {
+    CheckICache(i_cache(), instr);
+  }
+
+  std::array<char, 256> buffer;
+  const bool can_trace = InstructionTracingEnabled() || v8_flags.debug_sim;
+
+  if (can_trace) {
+    base::SNPrintF(trace_buf_, " ");
+    disasm::NameConverter converter;
+    disasm::Disassembler dasm(converter);
+    // Use a reasonably large buffer.
+    dasm.InstructionDecode(buffer, reinterpret_cast<uint8_t*>(instr));
+
+    // PrintF("EXECUTING  0x%08" PRIxPTR "   %-44s\n",
+    //        reinterpret_cast<intptr_t>(instr), buffer.data());
+  }
+  DecodeInstruction(instr);
+
+  if (can_trace && InstructionTracingEnabled()) {
+    PrintF("  0x%012" PRIxPTR "      %-44s\t%s\n",
+           reinterpret_cast<intptr_t>(instr), buffer.data(), trace_buf_.data());
   }
 
   if (watch_address_ != nullptr) {
@@ -9537,20 +9571,35 @@ void Simulator::InstructionDecode(Instruction* instr) {
   }
 }
 
+void Simulator::UpdateInstructionChecks() {
+  instruction_checks_ = v8_flags.stop_sim_at != 0 || v8_flags.check_icache ||
+                        v8_flags.debug_sim || InstructionTracingEnabled() ||
+                        watch_address_ != nullptr || !breakpoints_.empty();
+}
+
+V8_NOINLINE void Simulator::ExecuteWithChecks(Instruction* instr) {
+  if (icount_ == static_cast<sreg_t>(v8_flags.stop_sim_at)) {
+    RiscvDebugger dbg(this);
+    dbg.Debug();
+  } else {
+    InstructionDecode(instr);
+  }
+  CheckBreakpoints();
+}
+
 void Simulator::Execute() {
+  UpdateInstructionChecks();
   // Get the PC to simulate. Cannot use the accessor here as we need the
   // raw PC value and not the one used as input to arithmetic instructions.
   sreg_t program_counter = get_pc();
   while (program_counter != end_sim_pc) {
     Instruction* instr = reinterpret_cast<Instruction*>(program_counter);
     icount_++;
-    if (icount_ == static_cast<sreg_t>(v8_flags.stop_sim_at)) {
-      RiscvDebugger dbg(this);
-      dbg.Debug();
+    if (V8_UNLIKELY(instruction_checks_)) {
+      ExecuteWithChecks(instr);
     } else {
-      InstructionDecode(instr);
+      DecodeInstruction(instr);
     }
-    CheckBreakpoints();
     program_counter = get_pc();
   }
 }

@@ -1265,6 +1265,31 @@ void MacroAssembler::CompareStackLimit(Register with, StackLimitKind kind) {
   cmp(with, StackLimitAsOperand(kind));
 }
 
+void MacroAssembler::CompareRealStackLimit(uint32_t stack_space) {
+  ASM_CODE_COMMENT(this);
+  if (stack_space == 0) {
+    CompareStackLimit(esp, StackLimitKind::kRealStackLimit);
+    return;
+  }
+  push(eax);
+  if (stack_space < 4 * KB) {
+    // Page 0 is never mapped, so {esp >= 4 * KB} and {esp - stack_space}
+    // cannot underflow (e.g. compiled JS-to-Wasm wrappers).
+    lea(eax, Operand(esp, -static_cast<int32_t>(stack_space)));
+    CompareStackLimit(eax, StackLimitKind::kRealStackLimit);
+  } else {
+    Label underflow;
+    mov(eax, esp);
+    sub(eax, Immediate(static_cast<int32_t>(stack_space)));
+    // On underflow ({esp < stack_space}), {sub} leaves CF = 1; skip the
+    // compare so {pop} preserves CF = 1 ({below}).
+    j(below, &underflow, Label::kNear);
+    CompareStackLimit(eax, StackLimitKind::kRealStackLimit);
+    bind(&underflow);
+  }
+  pop(eax);
+}
+
 void MacroAssembler::StackOverflowCheck(Register num_args, Register scratch,
                                         Label* stack_overflow,
                                         bool include_receiver) {
@@ -2185,6 +2210,14 @@ void MacroAssembler::CheckPageFlag(Register object, Register scratch, int mask,
     test(Operand(scratch, MemoryChunk::FlagsOffset()), Immediate(mask));
   }
   j(cc, condition_met, condition_met_distance);
+}
+
+void MacroAssembler::JumpIfMarking(Label* is_marking,
+                                   Label::Distance condition_met_distance) {
+  DCHECK(root_array_available());
+  cmpb(Operand(kRootRegister, IsolateData::is_marking_flag_offset()),
+       Immediate(0));
+  j(not_equal, is_marking, condition_met_distance);
 }
 
 void MacroAssembler::PreCheckSkippedWriteBarrier(Register object,

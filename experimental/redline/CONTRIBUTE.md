@@ -122,7 +122,7 @@ const int calls = 1 + r.SmallCount(kAtomicsOpsMaxCalls.AsInt() - 1);
 Rules:
 
 - Every probability, count and limit in a component is a tunable. Do not write a number in the code.
-- The name starts with the owner: `generators.<Generator>.`, `mutators.<Mutator>.`, `codegen.<helper>.`, `minimizer.<reducer>.` or `flags.` (the random d8 flags).
+- The name starts with the owner: `generators.<Generator>.`, `mutators.<Mutator>.`, `codegen.<helper>.`, `minimizer.<reducer>.`, `salvage.`, `prelude.`, `explore.` or `flags.` (the random d8 flags of `maglev` and `turbolev`). The `fuzzilli` profile keeps the fixed numbers of Fuzzilli.
 - When you replace a number in existing code, the default is the old number. Then the behavior does not change.
 - `redline fuzz --help-tunables` lists all tunables. The flag `--tunable=NAME=VALUE` and the `tunables` block set them. The flag also works with `mutate` and `audit`.
 
@@ -611,6 +611,7 @@ class Truncator : public Reducer {
 
 1. Add `reducers.push_back(std::make_unique<YourReducer>());` to `Minimizer::CreateDefaultReducers()`.
 2. Do not add it to `Minimizer::DefaultOrder()` yet. The default order applies to every session. Change it only with A/B evidence.
+   The same rule applies to `Minimizer::CrashOrder()`, the order of the crash minimizer.
 3. Select your reducer in the configuration:
 
 ```json
@@ -618,6 +619,7 @@ class Truncator : public Reducer {
 ```
 
 An unknown name in this list is an error at startup.
+`crash_minimizer.reducers` selects the reducers of the crash minimizer in the same way.
 
 ### 5.4 Try the reducer on captured pairs
 
@@ -831,7 +833,7 @@ $ cat experimental/redline/presets/maglev.json
 ```
 
 - `d8_extra_args` is appended to the d8 flags, like `--d8-extra-args`.
-- `randomize_d8_flags` gives each new d8 process random extra flags (DESIGN.md section 5.4). The `flags.*` tunables set their probabilities.
+- `randomize_d8_flags` gives each new d8 process random extra flags (DESIGN.md section 5.4). The `flags.*` tunables set their probabilities in the `maglev` and `turbolev` profiles. The `fuzzilli` profile uses the fixed probabilities of Fuzzilli.
 - `selection` sets the strategies. All presets use the strategies of the latest A/B experiment: `rarity`, `rarity-partner` and `adaptive`.
 - `weights` replaces the base weight of the named generators. The others keep their built-in weight.
 
@@ -918,8 +920,9 @@ The second command writes one event per check and per minimization in `OUT/event
 ### 9.3 A crash
 
 A crash goes to `OUT/crashes/` with the minimized program (`.js`), the original program (`.orig.js`) and a report (`.txt`).
+A minimized crash also gets a reproducer (`.repro.js`): the prelude statements that the crash needs and the program. d8 runs it without the prelude.
 The report has the crash signature and the result of the reproduction runs.
-`redline minimize --oracle=crash FILE` runs the program with the same prelude as a session, and minimizes it again.
+`redline minimize --oracle=crash FILE` runs the program with the same prelude as a session, and minimizes it again. It keeps the crash signature of the first run.
 If the crash needs earlier programs, the `.history/` directory of the crash has them.
 The `.bundle.js` file has them and the crash program in one file for `d8 --bundle-reprl`.
 
@@ -1006,4 +1009,5 @@ checklist into commands and a report.
 - [ ] `--run`: the share of failures and timeouts is known and explained in the CL description.
 - [ ] Audit: no crash signature above 0.5% for a new or changed generator.
 - [ ] A/B: a change of a weight, a strategy or a default has a measured result in the CL description.
+- [ ] If you change the default prelude (`engine/prelude.cc`), run the whole-against-on-demand comparison on a corpus again. `prelude.on_demand` works only with the default prelude. Another prelude stays whole with a warning.
 - [ ] [TUTORIAL.md](TUTORIAL.md), [DESIGN.md](DESIGN.md) and this guide are still correct.

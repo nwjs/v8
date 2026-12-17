@@ -434,23 +434,35 @@ declare_args() {
   # as the backing store for all dictionary mode objects.
   v8_enable_swiss_name_dictionary = false
 
+  # Add a lookup_table field to DescriptorArray.
+  v8_add_descriptor_array_lookup_table = true
+
   # Enable hash lookup table in DescriptorArray instead of binary search.
-  v8_enable_descriptor_array_lookup_table = false
+  v8_enable_descriptor_array_lookup_table = true
 
   # If enabled then macro definitions that are used in externally visible
   # header files are placed in a separate header file v8-gn.h.
   v8_generate_external_defines_header = false
 
-  # Experimental feature for tracking constness of properties in non-global
-  # dictionaries. Enabling this also always keeps prototypes in dict mode,
-  # meaning that they are not switched to fast mode.
+  # Track PropertyConstness on non-global dictionary PropertyDetails.
   # Sets -DV8_DICT_PROPERTY_CONST_TRACKING
   v8_dict_property_const_tracking = false
+
+  # Experimental feature for keeping prototypes in dictionary mode and tracking
+  # prototype validity cell / compiler dependencies on dictionary properties.
+  # Sets -DV8_DICT_PROTOTYPES
+  v8_dict_prototypes = false
 
   # Enable map packing & unpacking (sets -DV8_MAP_PACKING).
   v8_enable_map_packing = false
 
+  # Enable C++ PromiseHooks (v8::Isolate::SetPromiseHook).
+  # Changing the default to false is planned for Chrome M164 / V8 16.4
+  # (branching February 8, 2027).
+  v8_enable_promise_hooks = true
+
   # Allow for JS promise hooks (instead of just C++).
+  # Requires v8_enable_promise_hooks.
   v8_enable_javascript_promise_hooks = true
 
   # Allow embedder data to be saved on continuations. Used to support
@@ -776,6 +788,8 @@ if (v8_enable_atomic_object_field_writes == "") {
 if (v8_enable_single_generation) {
   v8_allocation_site_tracking = false
 }
+assert(!v8_enable_javascript_promise_hooks || v8_enable_promise_hooks,
+       "JavaScript Promise hooks require v8_enable_promise_hooks.")
 assert(!v8_enable_concurrent_marking || v8_enable_atomic_object_field_writes,
        "Concurrent marking requires atomic object field writes.")
 if (v8_enable_trace_unoptimized == "") {
@@ -994,6 +1008,9 @@ if (v8_expose_public_symbols == "") {
 assert(
     !build_with_chromium || !v8_enable_partition_alloc,
     "V8 using partition_alloc from Chromium is not implemented at the moment")
+
+assert(!v8_dict_prototypes || v8_dict_property_const_tracking,
+       "v8_dict_prototypes requires v8_dict_property_const_tracking")
 
 v8_random_seed = "314159265"
 v8_toolset_for_shell = "host"
@@ -1644,6 +1661,13 @@ config("features") {
   if (v8_enable_swiss_name_dictionary) {
     defines += [ "V8_ENABLE_SWISS_NAME_DICTIONARY" ]
   }
+  assert(!v8_enable_descriptor_array_lookup_table ||
+             v8_add_descriptor_array_lookup_table,
+         "v8_enable_descriptor_array_lookup_table requires " +
+             "v8_add_descriptor_array_lookup_table")
+  if (v8_add_descriptor_array_lookup_table) {
+    defines += [ "V8_ADD_DESCRIPTOR_ARRAY_LOOKUP_TABLE" ]
+  }
   if (v8_enable_descriptor_array_lookup_table) {
     defines += [ "V8_ENABLE_DESCRIPTOR_ARRAY_LOOKUP_TABLE" ]
   }
@@ -1662,6 +1686,12 @@ config("features") {
   }
   if (v8_dict_property_const_tracking) {
     defines += [ "V8_DICT_PROPERTY_CONST_TRACKING" ]
+  }
+  if (v8_dict_prototypes) {
+    defines += [ "V8_DICT_PROTOTYPES" ]
+  }
+  if (v8_enable_promise_hooks) {
+    defines += [ "V8_ENABLE_PROMISE_HOOKS" ]
   }
   if (v8_enable_javascript_promise_hooks) {
     defines += [ "V8_ENABLE_JAVASCRIPT_PROMISE_HOOKS" ]
@@ -1710,6 +1740,9 @@ config("features") {
   }
   if (v8_use_zlib) {
     defines += [ "V8_USE_ZLIB" ]
+  }
+  if (v8_use_openssl) {
+    defines += [ "V8_USE_OPENSSL" ]
   }
   if (v8_value_deserializer_hard_fail) {
     defines += [ "V8_VALUE_DESERIALIZER_HARD_FAIL" ]
@@ -2221,8 +2254,6 @@ if (v8_postmortem_support) {
       "src/objects/map.cc",
       "src/objects/map.h",
       "src/objects/map-inl.h",
-      "src/objects/megadom-handler.h",
-      "src/objects/megadom-handler-inl.h",
       "src/objects/name.h",
       "src/objects/name-inl.h",
       "src/objects/number-string-cache.h",
@@ -2431,7 +2462,6 @@ torque_files = [
   "src/objects/data-handler.tq",
   "src/objects/debug-objects.tq",
   "src/objects/descriptor-array.tq",
-  "src/objects/embedder-data-array.tq",
   "src/objects/feedback-cell.tq",
   "src/objects/feedback-vector.tq",
   "src/objects/fixed-array-base.tq",
@@ -2461,7 +2491,6 @@ torque_files = [
   "src/objects/literal-objects.tq",
   "src/objects/managed.tq",
   "src/objects/map.tq",
-  "src/objects/megadom-handler.tq",
   "src/objects/microtask.tq",
   "src/objects/module.tq",
   "src/objects/name.tq",
@@ -2737,7 +2766,6 @@ if (v8_enable_experimental_tq_to_tsa) {
     action("run_torque_to_tsa" + suffix) {
       visibility = [
         ":*",
-        "test/cctest/:*",
         "tools/debug_helper/:*",
         "tools/gcmole/:*",
       ]
@@ -2808,7 +2836,6 @@ template("run_torque") {
   action("run_torque" + suffix) {
     visibility = [
       ":*",
-      "test/cctest/:*",
       "tools/debug_helper/:*",
       "tools/gcmole/:*",
     ]
@@ -3114,7 +3141,6 @@ v8_cluster_source_set("torque_generated_definitions") {
 
   deps = [
     ":generate_bytecode_builtins_list",
-    ":run_torque",
     ":v8_internal_headers",
     ":v8_libbase",
     ":v8_maybe_ecma402_icu4x",
@@ -3126,6 +3152,7 @@ v8_cluster_source_set("torque_generated_definitions") {
   }
 
   public_deps = [
+    ":run_torque",
     ":v8_abseil",
     ":v8_maybe_icu",
   ]
@@ -3642,6 +3669,7 @@ action("v8_dump_build_config") {
     "DEBUG_defined=$is_DEBUG_defined",
     "debugging_features=$v8_enable_debugging_features",
     "dict_property_const_tracking=$v8_dict_property_const_tracking",
+    "dict_prototypes=$v8_dict_prototypes",
     "direct_handle=$v8_enable_direct_handle",
     "disassembler=$v8_enable_disassembler",
     "dumpling=$v8_dumpling",
@@ -3668,6 +3696,7 @@ action("v8_dump_build_config") {
     "official_build=$is_official_build",
     "pointer_compression=$v8_enable_pointer_compression",
     "pointer_compression_shared_cage=$v8_enable_pointer_compression_shared_cage",
+    "promise_hooks=$v8_enable_promise_hooks",
     "runtime_call_stats=$v8_enable_runtime_call_stats",
     "sandbox=$v8_enable_sandbox",
     "sandbox_hardware_support=$v8_enable_sandbox_hardware_support",
@@ -3728,6 +3757,7 @@ generated_file("v8_generate_features_json") {
     v8_enable_pointer_compression = v8_enable_pointer_compression
     v8_enable_pointer_compression_shared_cage =
         v8_enable_pointer_compression_shared_cage
+    v8_enable_promise_hooks = v8_enable_promise_hooks
     v8_enable_sandbox = v8_enable_sandbox
     v8_enable_short_builtin_calls = v8_enable_short_builtin_calls
     v8_enable_v8_checks = v8_enable_v8_checks
@@ -3807,7 +3837,6 @@ v8_source_set("v8_snapshot") {
 v8_cluster_source_set("v8_initializers") {
   visibility = [
     ":*",
-    "test/cctest:*",
     "//tools/v8_context_snapshot:*",
     "//chrome:*",
   ]
@@ -4531,6 +4560,7 @@ v8_header_set("v8_internal_headers") {
     "src/compiler/turboshaft/stack-check-lowering-reducer.h",
     "src/compiler/turboshaft/store-store-elimination-reducer-inl.h",
     "src/compiler/turboshaft/string-escape-analysis-reducer.h",
+    "src/compiler/turboshaft/string-map-checks-reducer-inl.h",
     "src/compiler/turboshaft/string-view.h",
     "src/compiler/turboshaft/tracing.h",
     "src/compiler/turboshaft/turbolev-early-lowering-reducer-inl.h",
@@ -4733,7 +4763,6 @@ v8_header_set("v8_internal_headers") {
     "src/heap/marking-worklist.h",
     "src/heap/marking.h",
     "src/heap/memory-allocator.h",
-    "src/heap/memory-balancer.h",
     "src/heap/memory-chunk-constants.h",
     "src/heap/memory-chunk-inl.h",
     "src/heap/memory-chunk-layout.h",
@@ -4842,8 +4871,6 @@ v8_header_set("v8_internal_headers") {
     "src/objects/all-objects-inl.h",
     "src/objects/all-objects.h",
     "src/objects/allocation-site-inl.h",
-    "src/objects/allocation-site-scopes-inl.h",
-    "src/objects/allocation-site-scopes.h",
     "src/objects/allocation-site.h",
     "src/objects/api-callbacks-inl.h",
     "src/objects/api-callbacks.h",
@@ -4880,8 +4907,6 @@ v8_header_set("v8_internal_headers") {
     "src/objects/elements-inl.h",
     "src/objects/elements-kind.h",
     "src/objects/elements.h",
-    "src/objects/embedder-data-array-inl.h",
-    "src/objects/embedder-data-array.h",
     "src/objects/embedder-data-slot-inl.h",
     "src/objects/embedder-data-slot.h",
     "src/objects/feedback-cell-inl.h",
@@ -4976,8 +5001,6 @@ v8_header_set("v8_internal_headers") {
     "src/objects/map.h",
     "src/objects/maybe-object-inl.h",
     "src/objects/maybe-object.h",
-    "src/objects/megadom-handler-inl.h",
-    "src/objects/megadom-handler.h",
     "src/objects/microtask-inl.h",
     "src/objects/microtask.h",
     "src/objects/module-inl.h",
@@ -5041,8 +5064,6 @@ v8_header_set("v8_internal_headers") {
     "src/objects/source-text-module-inl.h",
     "src/objects/source-text-module.h",
     "src/objects/string-comparator.h",
-    "src/objects/string-forwarding-table-inl.h",
-    "src/objects/string-forwarding-table.h",
     "src/objects/string-inl.h",
     "src/objects/string-set-inl.h",
     "src/objects/string-set.h",
@@ -5984,6 +6005,7 @@ v8_header_set("v8_internal_headers") {
   }
 
   public_deps = [
+    ":generated_headers",
     ":torque_runtime_support",
     ":v8_flags",
     ":v8_headers",
@@ -5999,7 +6021,6 @@ v8_header_set("v8_internal_headers") {
 
   deps = [
     ":cppgc_headers",
-    ":generated_headers",
     ":v8_abseil",
     ":v8_heap_base_headers",
     ":v8_libbase",
@@ -6093,7 +6114,6 @@ v8_compiler_sources = [
   "src/compiler/operator-properties.cc",
   "src/compiler/operator.cc",
   "src/compiler/osr.cc",
-  "src/compiler/pipeline-statistics.cc",
   "src/compiler/pipeline.cc",
   "src/compiler/property-access-builder.cc",
   "src/compiler/raw-machine-assembler.cc",
@@ -6166,7 +6186,6 @@ v8_compiler_sources = [
   "src/compiler/typed-optimization.cc",
   "src/compiler/value-numbering-reducer.cc",
   "src/compiler/verifier.cc",
-  "src/compiler/zone-stats.cc",
 ]
 
 if (!v8_enable_maglev) {
@@ -6317,6 +6336,7 @@ exclude_from_compiler_cluster = [
   "src/compiler/wasm-load-elimination.cc",  # MayAlias.
   "src/compiler/backend/move-optimizer.cc",  # Unqualified Assembler on arm64
                                              # vs. using namespace turboshaft.
+  "src/maglev/maglev-ir.cc",  # Only here if !v8_enable_maglev.
 ]
 
 if (v8_enable_builtins_block_position) {
@@ -6335,11 +6355,14 @@ v8_cluster_source_set("v8_compiler_for_mksnapshot_source_set") {
 
   exclude_from_cluster = exclude_from_compiler_cluster
 
+  # Keep :v8_tracing out of public_deps/deps so that compiling v8_compiler does
+  # not wait for Perfetto's protozero code generation (libperfetto). Tracing in
+  # the compiler pipeline is delegated to pipeline-statistics.cc and
+  # wasm-compiler-definitions.cc in v8_base_without_compiler.
   public_deps = [
     ":generated_headers",
     ":v8_abseil",
     ":v8_maybe_icu",
-    ":v8_tracing",
   ]
   if (v8_enable_experimental_tq_to_tsa) {
     public_deps += [ ":run_torque_to_tsa" ]
@@ -6382,12 +6405,15 @@ v8_cluster_source_set("v8_compiler") {
 
   exclude_from_cluster = exclude_from_compiler_cluster
 
+  # Keep :v8_tracing out of public_deps/deps so that compiling v8_compiler does
+  # not wait for Perfetto's protozero code generation (libperfetto). Tracing in
+  # the compiler pipeline is delegated to pipeline-statistics.cc and
+  # wasm-compiler-definitions.cc in v8_base_without_compiler.
   public_deps = [
     ":generated_headers",
     ":v8_abseil",
     ":v8_internal_headers",
     ":v8_maybe_icu",
-    ":v8_tracing",
   ]
   if (v8_enable_experimental_tq_to_tsa) {
     public_deps += [ ":run_torque_to_tsa" ]
@@ -6548,6 +6574,8 @@ v8_cluster_source_set("v8_base_without_compiler") {
     "src/compiler-dispatcher/lazy-compile-dispatcher.cc",
     "src/compiler-dispatcher/optimizing-compile-dispatcher.cc",
     "src/compiler/linkage.cc",
+    "src/compiler/pipeline-statistics.cc",
+    "src/compiler/zone-stats.cc",
     "src/date/date.cc",
     "src/date/dateparser.cc",
     "src/debug/debug-block-list.cc",
@@ -6652,7 +6680,6 @@ v8_cluster_source_set("v8_base_without_compiler") {
     "src/heap/marking-worklist.cc",
     "src/heap/marking.cc",
     "src/heap/memory-allocator.cc",
-    "src/heap/memory-balancer.cc",
     "src/heap/memory-chunk.cc",
     "src/heap/memory-measurement.cc",
     "src/heap/memory-pool.cc",
@@ -6737,7 +6764,6 @@ v8_cluster_source_set("v8_base_without_compiler") {
     "src/objects/dependent-code.cc",
     "src/objects/elements-kind.cc",
     "src/objects/elements.cc",
-    "src/objects/embedder-data-array.cc",
     "src/objects/feedback-transition-table.cc",
     "src/objects/feedback-vector.cc",
     "src/objects/field-type.cc",
@@ -6789,7 +6815,6 @@ v8_cluster_source_set("v8_base_without_compiler") {
     "src/objects/simd.cc",
     "src/objects/source-text-module.cc",
     "src/objects/string-comparator.cc",
-    "src/objects/string-forwarding-table.cc",
     "src/objects/string-table.cc",
     "src/objects/string.cc",
     "src/objects/swiss-name-dictionary.cc",
@@ -7435,8 +7460,7 @@ v8_cluster_source_set("v8_base_without_compiler") {
     "//third_party/highway:libhwy",
   ]
 
-  if (current_cpu != "ppc64" && current_cpu != "s390x" &&
-      current_cpu != "loong64") {
+  if (v8_use_openssl) {
     if (defined(build_with_node) && build_with_node) {
       deps += [ "$node_openssl_path" ]
     } else {
@@ -7491,8 +7515,6 @@ v8_cluster_source_set("v8_base_without_compiler") {
   }
 
   if (v8_enable_i18n_support) {
-    deps += [ ":run_gen-regexp-special-case" ]
-    sources += [ "$target_gen_dir/src/regexp/special-case.cc" ]
     if (is_win) {
       deps += [ "$v8_icu_path:icudata" ]
     }
@@ -7568,6 +7590,9 @@ group("v8_base") {
   if (v8_use_checked_in_generated_headers) {
     public_deps += [ ":torque_generated_definitions" ]
     deps = [ ":verify_checked_in_generated_headers" ]
+  }
+  if (v8_enable_i18n_support) {
+    public_deps += [ ":regexp_special_case" ]
   }
 }
 
@@ -8662,6 +8687,9 @@ if (current_toolchain == v8_snapshot_toolchain) {
       # see verify_checked_in_generated_headers.
       deps += [ ":verify_checked_in_generated_headers" ]
     }
+    if (v8_enable_i18n_support) {
+      deps += [ ":regexp_special_case" ]
+    }
   }
 
   # This config disables a link time optimization "ICF", which may merge
@@ -8776,6 +8804,22 @@ if (v8_enable_i18n_support) {
       rebase_path(output_file, root_build_dir),
     ]
   }
+
+  v8_source_set("regexp_special_case") {
+    visibility = [ ":*" ]
+
+    sources = [ "$target_gen_dir/src/regexp/special-case.cc" ]
+
+    deps = [
+      ":run_gen-regexp-special-case",
+      ":v8_internal_headers",
+      ":v8_libbase",
+    ]
+
+    public_deps = [ ":v8_maybe_icu" ]
+
+    configs = [ ":internal_config" ]
+  }
 }
 
 ###############################################################################
@@ -8804,6 +8848,12 @@ group("gn_all") {
   # APIs. Only standalone V8 builds it: Chromium does not need it.
   if (is_linux && !build_with_chromium) {
     deps += [ "experimental/redline" ]
+  }
+
+  # Garage, an experimental terminal UI for viewing and diffing V8 traces,
+  # uses POSIX terminal APIs. Only standalone V8 builds it.
+  if ((is_linux || is_mac) && !build_with_chromium) {
+    deps += [ "experimental/garage" ]
   }
 
   if (v8_custom_deps != "") {
@@ -8923,11 +8973,6 @@ group("v8_archive") {
   testonly = true
 
   deps = [ ":d8" ]
-
-  if (!is_win) {
-    # On windows, cctest doesn't link with v8_static_library.
-    deps += [ "test/cctest" ]
-  }
 }
 
 # TODO(dglazkov): Remove the "!build_with_chromium" condition once this clause
@@ -9047,7 +9092,7 @@ if (is_component_build) {
     ]
 
     if (v8_enable_turbofan) {
-      # For cctest/test-serialize.
+      # For serialize-unittest.
       public_deps += [ ":v8_initializers" ]
     }
 
@@ -9122,7 +9167,7 @@ if (is_component_build) {
     ]
 
     if (v8_enable_turbofan) {
-      # For cctest/test-serialize.
+      # For serialize-unittest.
       public_deps += [ ":v8_initializers" ]
     }
 
@@ -9211,6 +9256,40 @@ v8_executable("d8") {
   }
 
   defines = []
+
+  if (v8_enable_experimental_mock_dom) {
+    defines += [ "V8_ENABLE_EXPERIMENTAL_MOCK_DOM" ]
+    sources += [
+      "experimental/d8/mock-dom/bindings-canvas.cc",
+      "experimental/d8/mock-dom/bindings-core.cc",
+      "experimental/d8/mock-dom/bindings-element.cc",
+      "experimental/d8/mock-dom/bindings-indexeddb.cc",
+      "experimental/d8/mock-dom/bindings-misc.cc",
+      "experimental/d8/mock-dom/bindings-range.cc",
+      "experimental/d8/mock-dom/bindings-window.cc",
+      "experimental/d8/mock-dom/bindings.h",
+      "experimental/d8/mock-dom/css.cc",
+      "experimental/d8/mock-dom/css.h",
+      "experimental/d8/mock-dom/dom.cc",
+      "experimental/d8/mock-dom/dom.h",
+      "experimental/d8/mock-dom/html.cc",
+      "experimental/d8/mock-dom/html.h",
+      "experimental/d8/mock-dom/interfaces.h",
+      "experimental/d8/mock-dom/isolate-data.h",
+      "experimental/d8/mock-dom/layout.cc",
+      "experimental/d8/mock-dom/layout.h",
+      "experimental/d8/mock-dom/mock-dom.cc",
+      "experimental/d8/mock-dom/mock-dom.h",
+      "experimental/d8/mock-dom/objects.cc",
+      "experimental/d8/mock-dom/objects.h",
+      "experimental/d8/mock-dom/selector.cc",
+      "experimental/d8/mock-dom/selector.h",
+      "experimental/d8/mock-dom/strings.cc",
+      "experimental/d8/mock-dom/strings.h",
+      "experimental/d8/mock-dom/url.cc",
+      "experimental/d8/mock-dom/url.h",
+    ]
+  }
 
   if (v8_enable_vtunejit) {
     deps += [ "third_party/vtune:v8_vtune" ]
@@ -9471,6 +9550,13 @@ if (v8_enable_webassembly) {
       "test/common/wasm/wasm-run-utils.h",
       "tools/wasm/mjsunit-module-disassembler-impl.h",
     ]
+
+    if (v8_wasm_random_fuzzers) {
+      sources += [
+        "test/common/wasm/deopt-fuzzer-utils.cc",
+        "test/common/wasm/deopt-fuzzer-utils.h",
+      ]
+    }
 
     deps = [
       ":fuzzer_support",

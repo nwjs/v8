@@ -170,6 +170,8 @@ bool Runtime::IsNonReturning(FunctionId id) {
     case Runtime::kThrowSymbolAsyncIteratorInvalid:
     case Runtime::kThrowTypeError:
     case Runtime::kThrowConstAssignError:
+    case Runtime::kThrowExpectAnObjectWithUsing:
+    case Runtime::kThrowSuppressedErrorAtDisposal:
     case Runtime::kTerminateExecution:
 #if V8_ENABLE_WEBASSEMBLY
     case Runtime::kThrowWasmError:
@@ -244,6 +246,7 @@ bool Runtime::IsEnabledForFuzzing(FunctionId id) {
       case Runtime::kCompileBaseline:
 #if V8_ENABLE_WEBASSEMBLY && V8_WASM_RANDOM_FUZZERS
       case Runtime::kWasmGenerateRandomModule:
+      case Runtime::kWasmGenerateRandomRevecModule:
 #endif  // V8_ENABLE_WEBASSEMBLY && V8_WASM_RANDOM_FUZZERS
 #if V8_ENABLE_WEBASSEMBLY
       case Runtime::kWasmArray:

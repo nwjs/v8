@@ -228,6 +228,99 @@ TEST_F(HeapTest, LimitsComputationBoundariesConstruction) {
   EXPECT_EQ(0u, at_most.minimum_global_allocation_limit);
 }
 
+TEST_F(HeapTest, InitialOldGenerationAllocationLimit) {
+  if (v8_flags.initial_old_space_size != 0 || v8_flags.initial_heap_size != 0 ||
+      v8_flags.preconfigured_old_space_size != 0 ||
+      v8_flags.max_old_space_size != 0 || v8_flags.max_heap_size != 0) {
+    return;
+  }
+
+  std::unique_ptr<v8::ArrayBuffer::Allocator> array_buffer_allocator(
+      v8::ArrayBuffer::Allocator::NewDefaultAllocator());
+
+  // Default: uses 32 MB without setting a minimum.
+  {
+    v8::Isolate::CreateParams create_params;
+    create_params.array_buffer_allocator = array_buffer_allocator.get();
+    create_params.constraints.set_max_old_generation_size_in_bytes(256 * MB);
+    v8::Isolate* isolate = v8::Isolate::New(create_params);
+    Heap* heap = reinterpret_cast<Isolate*>(isolate)->heap();
+    if (heap->limits()->using_initial_limit()) {
+      EXPECT_EQ(32u * MB, heap->OldGenerationAllocationLimitForTesting());
+    }
+    EXPECT_EQ(0u, heap->limits()->min_old_generation_size());
+    isolate->Dispose();
+  }
+
+  // Embedder ResourceConstraints::initial_old_generation_size_in_bytes()
+  // overrides the 32 MB default without setting a minimum, and tiny values are
+  // clamped to MinOldGenerationSize().
+  {
+    v8::Isolate::CreateParams create_params;
+    create_params.array_buffer_allocator = array_buffer_allocator.get();
+    create_params.constraints.set_max_old_generation_size_in_bytes(256 * MB);
+    create_params.constraints.set_initial_old_generation_size_in_bytes(48 * MB);
+    v8::Isolate* isolate = v8::Isolate::New(create_params);
+    Heap* heap = reinterpret_cast<Isolate*>(isolate)->heap();
+    if (heap->limits()->using_initial_limit()) {
+      EXPECT_EQ(48u * MB, heap->OldGenerationAllocationLimitForTesting());
+    }
+    EXPECT_EQ(0u, heap->limits()->min_old_generation_size());
+    isolate->Dispose();
+  }
+  {
+    v8::Isolate::CreateParams create_params;
+    create_params.array_buffer_allocator = array_buffer_allocator.get();
+    create_params.constraints.set_max_old_generation_size_in_bytes(256 * MB);
+    create_params.constraints.set_initial_old_generation_size_in_bytes(1);
+    v8::Isolate* isolate = v8::Isolate::New(create_params);
+    Heap* heap = reinterpret_cast<Isolate*>(isolate)->heap();
+    if (heap->limits()->using_initial_limit()) {
+      EXPECT_EQ(Heap::MinOldGenerationSize(),
+                heap->OldGenerationAllocationLimitForTesting());
+    }
+    EXPECT_EQ(0u, heap->limits()->min_old_generation_size());
+    isolate->Dispose();
+  }
+
+  // Explicit --preconfigured-old-space-size overrides constraints without
+  // setting a minimum.
+  {
+    FlagScope<size_t> preconfigured_old_space(
+        &v8_flags.preconfigured_old_space_size, 20);
+    v8::Isolate::CreateParams create_params;
+    create_params.array_buffer_allocator = array_buffer_allocator.get();
+    create_params.constraints.set_max_old_generation_size_in_bytes(256 * MB);
+    create_params.constraints.set_initial_old_generation_size_in_bytes(48 * MB);
+    v8::Isolate* isolate = v8::Isolate::New(create_params);
+    Heap* heap = reinterpret_cast<Isolate*>(isolate)->heap();
+    if (heap->limits()->using_initial_limit()) {
+      EXPECT_EQ(20u * MB, heap->OldGenerationAllocationLimitForTesting());
+    }
+    EXPECT_EQ(0u, heap->limits()->min_old_generation_size());
+    isolate->Dispose();
+  }
+
+  // Explicit --initial-old-space-size overrides both --preconfigured-old-space-
+  // size and constraints, and sets minimum.
+  {
+    FlagScope<size_t> preconfigured_old_space(
+        &v8_flags.preconfigured_old_space_size, 20);
+    FlagScope<size_t> initial_old_space(&v8_flags.initial_old_space_size, 64);
+    v8::Isolate::CreateParams create_params;
+    create_params.array_buffer_allocator = array_buffer_allocator.get();
+    create_params.constraints.set_max_old_generation_size_in_bytes(256 * MB);
+    create_params.constraints.set_initial_old_generation_size_in_bytes(48 * MB);
+    v8::Isolate* isolate = v8::Isolate::New(create_params);
+    Heap* heap = reinterpret_cast<Isolate*>(isolate)->heap();
+    if (heap->limits()->using_initial_limit()) {
+      EXPECT_EQ(64u * MB, heap->OldGenerationAllocationLimitForTesting());
+    }
+    EXPECT_EQ(64u * MB, heap->limits()->min_old_generation_size());
+    isolate->Dispose();
+  }
+}
+
 namespace {
 std::pair<size_t, size_t> HeapLimitsForPhysicalMemory(
     uint64_t physical_memory) {
@@ -825,7 +918,7 @@ TEST_F(HeapTest, Regress978156) {
     SafepointScope scope(isolate(), kGlobalSafepointForSharedSpaceIsolate);
     heap->tracer()->StartCycle(
         GarbageCollector::MARK_COMPACTOR, GarbageCollectionReason::kTesting,
-        "collector cctest", GCTracer::MarkingType::kIncremental);
+        "collector unittest", GCTracer::MarkingType::kIncremental);
     marking->Start(GarbageCollector::MARK_COMPACTOR,
                    GarbageCollectionReason::kTesting, "testing");
   }
@@ -1944,8 +2037,7 @@ void RunCompilationCacheCachingBehaviorTest(HeapTest* test,
   // The script should be in the cache now.
   {
     v8::HandleScope scope(test->v8_isolate());
-    ScriptDetails script_details(Handle<Object>(),
-                                 v8::ScriptOriginOptions(true, false));
+    ScriptDetails script_details{Handle<Object>(), v8::ScriptOriginOptions()};
     auto lookup_result =
         compilation_cache->LookupScript(source, script_details, language_mode);
     EXPECT_FALSE(lookup_result.toplevel_sfi().is_null());
@@ -1961,8 +2053,7 @@ void RunCompilationCacheCachingBehaviorTest(HeapTest* test,
   }
   {
     v8::HandleScope scope(test->v8_isolate());
-    ScriptDetails script_details(Handle<Object>(),
-                                 v8::ScriptOriginOptions(true, false));
+    ScriptDetails script_details{Handle<Object>(), v8::ScriptOriginOptions()};
     auto lookup_result =
         compilation_cache->LookupScript(source, script_details, language_mode);
     EXPECT_FALSE(lookup_result.toplevel_sfi().is_null());
@@ -1986,8 +2077,7 @@ void RunCompilationCacheCachingBehaviorTest(HeapTest* test,
   {
     v8::HandleScope scope(test->v8_isolate());
     // Ensure code aging cleared the entry from the cache.
-    ScriptDetails script_details(Handle<Object>(),
-                                 v8::ScriptOriginOptions(true, false));
+    ScriptDetails script_details{Handle<Object>(), v8::ScriptOriginOptions()};
     auto lookup_result =
         compilation_cache->LookupScript(source, script_details, language_mode);
     EXPECT_TRUE(lookup_result.toplevel_sfi().is_null());
@@ -5661,11 +5751,6 @@ TEST_F(HeapTest, NewSpaceAllocationCounter) {
 }
 
 TEST_F(HeapTest, OldSpaceAllocationCounter) {
-  // Using the string forwarding table can free allocations during sweeping, due
-  // to ThinString trimming, thus failing this test.
-  // The flag (and handling of the forwarding table/ThinString transitions in
-  // young gen) is only temporary so we just skip this test for now.
-  if (v8_flags.always_use_string_forwarding_table) return;
   ManualGCScope manual_gc_scope(i_isolate());
   v8::HandleScope scope(v8_isolate());
   Isolate* isolate = i_isolate();
@@ -7540,6 +7625,71 @@ TEST_F(HeapTest, ClearLeftTrimmedSlotPreservesCageBase) {
 #else
   EXPECT_EQ(*slot, Smi::zero());
 #endif
+}
+
+TEST_F(HeapTest, ScavengerShortcutFlatConsToThinString) {
+  if (v8_flags.single_generation || v8_flags.gc_global) return;
+  FLAG_VALUE_SCOPE(shortcut_strings_with_stack, true);
+  ManualGCScope manual_gc_scope(i_isolate());
+  Isolate* isolate = i_isolate();
+  Factory* factory = isolate->factory();
+  HandleScope outer_scope(isolate);
+
+  IndirectHandle<String> canonical =
+      factory->InternalizeUtf8String("sample_prefix_0123456789_sample_suffix");
+  ASSERT_TRUE(IsInternalizedString(*canonical));
+  ASSERT_FALSE(HeapLayout::InYoungGeneration(*canonical));
+
+  IndirectHandle<FixedArray> slots =
+      factory->NewFixedArray(3, AllocationType::kOld);
+
+  {
+    HandleScope inner_scope(isolate);
+
+    DirectHandle<String> prefix =
+        factory->NewStringFromAsciiChecked("sample_prefix_");
+    DirectHandle<String> suffix =
+        factory->NewStringFromAsciiChecked("0123456789_sample_suffix");
+    DirectHandle<ConsString> parent = Cast<ConsString>(
+        factory->NewConsString(prefix, suffix, AllocationType::kYoung)
+            .ToHandleChecked());
+    // Flatten allocates a young SeqString with the same content as `canonical`
+    // and rewrites `parent` into a flat ConsString pointing to it.
+    DirectHandle<String> child =
+        String::Flatten(isolate, parent, AllocationType::kYoung);
+    ASSERT_TRUE(parent->IsFlat());
+    ASSERT_EQ(parent->first(), *child);
+    ASSERT_TRUE(HeapLayout::InYoungGeneration(*parent));
+    ASSERT_TRUE(HeapLayout::InYoungGeneration(*child));
+
+    // Internalizing `child` hits `canonical` in the StringTable and converts
+    // `child` in-place into a young ThinString while `parent->first()` still
+    // points to it.
+    ASSERT_EQ(*factory->InternalizeString(child), *canonical);
+    ASSERT_TRUE(IsThinString(*child));
+    ASSERT_EQ(parent->first(), *child);
+
+    // Visit [child, parent, child] in order during minor GC.
+    slots->set(0, *child);
+    slots->set(1, *parent);
+    slots->set(2, *child);
+  }
+
+  {
+    DisableConservativeStackScanningScopeForTesting no_css(heap());
+    InvokeAtomicMinorGC();
+  }
+
+  // Identical pre-GC references must always relocate to the same HeapObject.
+  EXPECT_EQ(slots->get(0), slots->get(2));
+
+  if (!v8_flags.minor_ms && !v8_flags.sticky_mark_bits &&
+      !v8_flags.stress_scavenger_conservative_object_pinning) {
+    for (int i = 0; i < 3; ++i) {
+      EXPECT_EQ(slots->get(i), *canonical);
+      EXPECT_FALSE(IsThinString(slots->get(i)));
+    }
+  }
 }
 
 }  // namespace internal

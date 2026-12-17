@@ -177,9 +177,7 @@ TEST_F(AccessorTest, CachedAccessorOnGlobalObject) {
   v8::Local<v8::Object> obj = ctx->Global();
 
   // Install the private property on the instance.
-  CHECK(obj->SetPrivate(isolate()->GetCurrentContext(), priv,
-                        v8::Undefined(isolate()))
-            .FromJust());
+  CHECK(obj->SetPrivate(ctx, priv, v8::Undefined(isolate())).FromJust());
 
   {
     v8::Context::Scope context_scope(ctx);
@@ -188,7 +186,7 @@ TEST_F(AccessorTest, CachedAccessorOnGlobalObject) {
     EXPECT_THAT(RunJS("draft"), IsUndefined());
 
     // Set hidden property.
-    CHECK(obj->SetPrivate(context(), priv, v8::Integer::New(isolate(), 123))
+    CHECK(obj->SetPrivate(ctx, priv, v8::Integer::New(isolate(), 123))
               .FromJust());
 
     // Test ICs.
@@ -205,7 +203,7 @@ TEST_F(AccessorTest, CachedAccessorOnGlobalObject) {
     EXPECT_THAT(RunJS("f()"), IsInt32(123));
 
     // Reset hidden property.
-    CHECK(obj->SetPrivate(context(), priv, v8::Integer::New(isolate(), 456))
+    CHECK(obj->SetPrivate(ctx, priv, v8::Integer::New(isolate(), 456))
               .FromJust());
 
     // Test TurboFan.
@@ -213,7 +211,7 @@ TEST_F(AccessorTest, CachedAccessorOnGlobalObject) {
 
     EXPECT_THAT(RunJS("f()"), IsInt32(456));
 
-    CHECK(obj->SetPrivate(context(), priv, v8::Integer::New(isolate(), 456))
+    CHECK(obj->SetPrivate(ctx, priv, v8::Integer::New(isolate(), 456))
               .FromJust());
     // Test non-global ICs.
     RunJS(
@@ -230,7 +228,7 @@ TEST_F(AccessorTest, CachedAccessorOnGlobalObject) {
     EXPECT_THAT(RunJS("g()"), IsInt32(456));
 
     // Reset hidden property.
-    CHECK(obj->SetPrivate(context(), priv, v8::Integer::New(isolate(), 789))
+    CHECK(obj->SetPrivate(ctx, priv, v8::Integer::New(isolate(), 789))
               .FromJust());
 
     // Test non-global access in TurboFan.
@@ -305,8 +303,7 @@ TEST_F(AccessorTest, CachedAccessorOnGlobalObjectReconfigureAndDelete) {
   v8::Local<v8::FunctionTemplate> cached_getter =
       v8::FunctionTemplate::NewWithCache(isolate(), UnreachableCallback, priv,
                                          v8::Local<v8::Value>());
-  object_template->SetPrivate(priv, v8::Integer::New(isolate(), 123),
-                              v8::DontDelete);
+  object_template->SetPrivate(priv, v8::Integer::New(isolate(), 123));
   object_template->SetAccessorProperty(NewString("draft"), cached_getter);
   object_template->SetAccessorProperty(NewString("draft2"), cached_getter);
   object_template->SetAccessorProperty(NewString("draft3"), cached_getter);
@@ -399,6 +396,13 @@ TEST_F(AccessorTest, CachedAccessorOnGlobalObjectReconfigureAndDelete) {
     EXPECT_THAT(RunJS(ctx, "loadGlobal3()"), IsInt32(99));
     EXPECT_THAT(RunJS(ctx, "loadProp3(globalThis)"), IsInt32(123));
     EXPECT_THAT(RunJS(ctx, "loadKeep()"), IsInt32(123));
+
+    CHECK(ctx->Global()
+              ->SetPrivate(ctx, priv, v8::Integer::New(isolate(), 456))
+              .FromJust());
+    EXPECT_THAT(RunJS(ctx, "loadKeep()"), IsInt32(456));
+    CHECK(ctx->Global()->DeletePrivate(ctx, priv).FromJust());
+    CHECK(!ctx->Global()->HasPrivate(ctx, priv).FromJust());
   }
 }
 

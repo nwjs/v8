@@ -12,12 +12,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <span>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 
@@ -88,7 +90,7 @@
 #include "src/logging/runtime-call-stats-scope.h"
 #include "src/numbers/hash-seed-inl.h"
 #include "src/objects/abstract-code-inl.h"
-#include "src/objects/allocation-site.h"
+#include "src/objects/allocation-site-inl.h"
 #include "src/objects/backing-store.h"
 #include "src/objects/call-site-info-inl.h"
 #include "src/objects/feedback-vector.h"
@@ -106,6 +108,8 @@
 #include "src/objects/objects.h"
 #include "src/objects/promise-inl.h"
 #include "src/objects/property-descriptor.h"
+#include "src/objects/script-inl.h"
+#include "src/objects/shared-function-info-inl.h"
 #include "src/objects/slots.h"
 #include "src/objects/smi.h"
 #include "src/objects/source-text-module-inl.h"
@@ -121,7 +125,6 @@
 #include "src/snapshot/embedded/embedded-file-writer-interface.h"
 #include "src/snapshot/read-only-deserializer.h"
 #include "src/snapshot/shared-heap-deserializer.h"
-#include "src/snapshot/snapshot.h"
 #include "src/snapshot/startup-deserializer.h"
 #include "src/strings/string-builder-inl.h"
 #include "src/strings/string-stream.h"
@@ -151,6 +154,7 @@
 #include "src/builtins/builtins-inl.h"
 #include "src/debug/debug-wasm-objects.h"
 #include "src/trap-handler/trap-handler.h"
+#include "src/wasm/baseline/liftoff-compiler.h"
 #include "src/wasm/stacks.h"
 #include "src/wasm/wasm-code-manager.h"
 #include "src/wasm/wasm-code-pointer-table-inl.h"
@@ -840,7 +844,7 @@ void Isolate::PushParamsAndContinue(void* ptr1, void* ptr2, void* ptr3,
 void StackTraceFailureMessage::Print() volatile {
   // Print the details of this failure message object, including its own address
   // to force stack allocation.
-  static_assert(arraysize(ptrs_) >= 6);
+  static_assert(std::extent_v<decltype(ptrs_)> >= 6);
   base::OS::PrintError(
       "Stacktrace:\n    ptr0=%p\n    ptr1=%p\n    ptr2=%p\n    ptr3=%p\n    "
       "ptr4=%p\n    ptr5=%p\n    failure_message_object=%p\n%s",
@@ -854,23 +858,27 @@ StackTraceFailureMessage::StackTraceFailureMessage(
     Isolate* isolate, StackTraceFailureMessage::StackTraceMode mode,
     const Address* ptrs, size_t ptrs_count)
     : isolate_(isolate) {
-  size_t ptrs_size = std::min(arraysize(ptrs_), ptrs_count);
+  size_t ptrs_size = std::min(std::size(ptrs_), ptrs_count);
   std::copy(ptrs, ptrs + ptrs_size, &ptrs_[0]);
 
   if (mode == kIncludeStackTrace) {
     // Write a stracktrace into the {js_stack_trace_} buffer.
-    const size_t buffer_length = arraysize(js_stack_trace_);
+    constexpr size_t buffer_length = std::extent_v<decltype(js_stack_trace_)>;
     FixedStringAllocator fixed(&js_stack_trace_[0], buffer_length - 1);
     StringStream accumulator(&fixed, StringStream::kPrintObjectConcise);
     isolate_->PrintStack(&accumulator, Isolate::kPrintStackVerbose,
                          AllowAllocation{false});
-    // Keeping a reference to the last code objects to increase likelihood that
-    // they get included in the minidump.
-    const size_t code_objects_length = arraysize(code_objects_);
+    // Keeping a reference to the code objects of the topmost frames to increase
+    // likelihood that they get included in the minidump.
+    const size_t code_objects_length = std::size(code_objects_);
     size_t i = 0;
     StackFrameIterator it(isolate_);
     for (; !it.done() && i < code_objects_length; it.Advance()) {
-      code_objects_[i++] = it.frame()->unchecked_code().ptr();
+      std::optional<Tagged<GcSafeCode>> code =
+          isolate_->heap()->GcSafeTryFindCodeForInnerPointer(
+              it.frame()->maybe_unauthenticated_pc());
+      if (!code.has_value()) continue;
+      code_objects_[i++] = code->ptr();
     }
   }
 }
@@ -965,14 +973,6 @@ MaybeDirectHandle<WasmSuspenderObject> TryGetWasmSuspender(
 }
 #endif  // V8_ENABLE_WEBASSEMBLY
 
-int GetGeneratorBytecodeOffset(
-    DirectHandle<JSGeneratorObject> generator_object) {
-  // The stored bytecode offset is relative to a different base than what
-  // is used in the source position table, hence the subtraction.
-  return Smi::ToInt(generator_object->input_or_debug_pos()) -
-         (BytecodeArray::kHeaderSize - kHeapObjectTag);
-}
-
 class CallSiteBuilder {
  public:
   CallSiteBuilder(Isolate* isolate, FrameSkipMode mode, uint32_t limit,
@@ -1048,7 +1048,7 @@ class CallSiteBuilder {
     DirectHandle<JSAny> receiver(generator_object->receiver(), isolate_);
     DirectHandle<BytecodeArray> code(
         function->shared()->GetBytecodeArray(isolate_), isolate_);
-    int offset = GetGeneratorBytecodeOffset(generator_object);
+    int offset = generator_object->code_offset(*code);
 
     AppendFrame(receiver, function, code, offset, flags);
   }
@@ -2974,10 +2974,7 @@ Tagged<Object> Isolate::UnwindAndFindHandler() {
           reinterpret_cast<uintptr_t>(iter.wasm_stack()->jslimit());
       stack_guard()->SetStackLimitForStackSwitching(limit);
       iter.wasm_stack()->clear_stack_switch_info();
-#if V8_OS_WIN
-      base::Stack::SetCurrentThreadStackBounds(iter.wasm_stack()->limit(),
-                                               iter.wasm_stack()->base());
-#endif
+      iter.wasm_stack()->SwitchStackBoundsFromCentral();
     }
 #endif
 
@@ -3494,9 +3491,10 @@ HandlerTable::CatchPrediction PredictException(const FrameSummary& summary,
 
 HandlerTable::CatchPrediction PredictExceptionFromGenerator(
     DirectHandle<JSGeneratorObject> generator, Isolate* isolate) {
-  return PredictExceptionFromBytecode(
-      generator->function()->shared()->GetBytecodeArray(isolate),
-      GetGeneratorBytecodeOffset(generator));
+  Tagged<BytecodeArray> bytecode =
+      generator->function()->shared()->GetBytecodeArray(isolate);
+  return PredictExceptionFromBytecode(bytecode,
+                                      generator->code_offset(bytecode));
 }
 
 Isolate::CatchType ToCatchType(HandlerTable::CatchPrediction prediction) {
@@ -3595,7 +3593,9 @@ Tagged<Object> Isolate::ThrowIllegalOperation() {
 
 void Isolate::PrintCurrentStackTrace(
     std::ostream& out,
-    PrintCurrentStackTraceFilterCallback should_include_frame_callback) {
+    PrintCurrentStackTraceFilterCallback should_include_frame_callback,
+    PrintCurrentStackTraceWithOriginFilterCallback origin_filter_callback) {
+  DCHECK(!should_include_frame_callback || !origin_filter_callback);
   Handle<FixedArray> frames =
       CaptureSimpleStackTrace(this, static_cast<int>(FixedArray::kMaxLength),
                               SKIP_NONE, factory()->undefined_value());
@@ -3603,13 +3603,44 @@ void Isolate::PrintCurrentStackTrace(
 
   uint32_t frame_count =
       frames->ulength().value() / CallSiteInfo::Fields::kCount;
+  DirectHandleVector<Script> frame_scripts(this);
+  if (origin_filter_callback) {
+    frame_scripts.resize(frame_count);
+    DirectHandle<Script> caller_script;
+    // A frame without a script uses its nearest caller's script. Callers come
+    // after their callees in `frames`, so fill this in from the end.
+    for (uint32_t i = frame_count; i > 0; --i) {
+      DirectHandle<CallSiteInfo> frame =
+          CallSiteInfo::ConstructFromRawData(this, frames, i - 1);
+      DirectHandle<Script> script;
+      if (CallSiteInfo::GetScript(this, frame).ToHandle(&script)) {
+        caller_script = script;
+      } else {
+        script = caller_script;
+      }
+      frame_scripts[i - 1] = script;
+    }
+  }
+
   for (uint32_t i = 0; i < frame_count; ++i) {
     DirectHandle<CallSiteInfo> frame =
         CallSiteInfo::ConstructFromRawData(this, frames, i);
 
     bool include_frame = true;
-    if (should_include_frame_callback) {
-      Tagged<Object> raw_script_name = frame->GetScriptNameOrSourceURL();
+    if (should_include_frame_callback || origin_filter_callback) {
+      Tagged<Object> raw_script_name = ReadOnlyRoots(this).null_value();
+      bool is_shared_cross_origin = false;
+      if (origin_filter_callback) {
+        DirectHandle<Script> script = frame_scripts[i];
+        if (!script.is_null()) {
+          raw_script_name = script->GetNameOrSourceURL();
+          is_shared_cross_origin =
+              script->origin_options().IsSharedCrossOrigin();
+        }
+      } else {
+        raw_script_name = frame->GetScriptNameOrSourceURL();
+      }
+
       v8::Local<v8::String> script_name_local;
       v8::Isolate* v8_isolate = reinterpret_cast<v8::Isolate*>(this);
 
@@ -3620,8 +3651,14 @@ void Isolate::PrintCurrentStackTrace(
       } else {
         script_name_local = v8::String::Empty(v8_isolate);
       }
-      include_frame =
-          should_include_frame_callback(v8_isolate, script_name_local);
+
+      if (origin_filter_callback) {
+        include_frame = origin_filter_callback(v8_isolate, script_name_local,
+                                               is_shared_cross_origin);
+      } else {
+        include_frame =
+            should_include_frame_callback(v8_isolate, script_name_local);
+      }
     }
 
     if (include_frame) {
@@ -4560,22 +4597,20 @@ void Isolate::IterateRegistersAndStackOfSimulator(
 
 #if V8_ENABLE_WEBASSEMBLY
 bool Isolate::IsOnCentralStack(Address addr) {
+#if USE_SIMULATOR
   auto stack = SimulatorStack::GetCentralStackView(this);
-  Address stack_base = reinterpret_cast<Address>(stack.end());
-  if (addr > stack_base) return false;
   Address stack_top = reinterpret_cast<Address>(stack.begin());
-  if (stack_top < addr) return true;
-#if !USE_SIMULATOR
-  // V8's stack limit is a conservative estimate.
-  // Try to use the real stack limit now to avoid false negatives.
-  // This is a slow operation on some configurations, so only use this as a
-  // fallback.
-  Address real_stack_top = base::Stack::GetReservedStackLimit();
-  if (real_stack_top != kNullAddress && real_stack_top < addr) {
-    return true;
+  Address stack_base = reinterpret_cast<Address>(stack.end());
+#else
+  base::Stack::StackBounds bounds = base::Stack::GetStackBounds();
+  Address stack_base = bounds.start;
+  Address stack_top = bounds.reserved_limit;
+  if (V8_UNLIKELY(stack_top == kNullAddress)) {
+    stack_top =
+        stack_base - (stack_size() + SimulatorStack::JSStackLimitMargin());
   }
 #endif
-  return false;
+  return stack_top < addr && addr <= stack_base;
 }
 
 bool Isolate::IsOnCentralStack() {
@@ -4701,7 +4736,7 @@ Isolate::SwitchStacks<wasm::JumpBuffer::Retired, wasm::JumpBuffer::Inactive>(
 
 void Isolate::RetireWasmStack(wasm::StackMemory* stack) {
   // Clear the owning {WasmStackObject}'s external pointer to prevent a UAF.
-#ifdef V8_ENABLE_SANDBOX
+#ifdef V8_COMPRESS_POINTERS
   stack->ClearExternalPointerTableEntry();
 #else
   if (!stack->stack_obj().is_null()) {
@@ -4809,8 +4844,8 @@ void Isolate::Deinitialize(Isolate* isolate) {
   // the isolate can access it in their destructors without having a
   // direct pointer. We don't use Enter/Exit here to avoid
   // initializing the thread data.
-  PerIsolateThreadData* saved_data = isolate->CurrentPerIsolateThreadData();
-  Isolate* saved_isolate = isolate->TryGetCurrent();
+  PerIsolateThreadData* saved_data = Isolate::CurrentPerIsolateThreadData();
+  Isolate* saved_isolate = Isolate::TryGetCurrent();
   SetIsolateThreadLocals(isolate, nullptr);
   isolate->set_thread_id(base::ThreadId::Current());
   isolate->heap()->SetStackStart();
@@ -5299,6 +5334,7 @@ void Isolate::Deinit() {
 #endif  // defined(V8_ENABLE_ETW_STACK_WALKING)
 
 #if V8_ENABLE_WEBASSEMBLY
+  ReleaseWasmLiftoffContext();
   wasm::GetWasmEngine()->RemoveIsolate(this);
 
   delete wasm_code_look_up_cache_;
@@ -5324,12 +5360,7 @@ void Isolate::Deinit() {
 
   ClearSerializerData();
 
-  if (OwnsStringTables()) {
-    string_forwarding_table()->TearDown();
-  } else {
-    DCHECK_NULL(string_table_.get());
-    DCHECK_NULL(string_forwarding_table_.get());
-  }
+  DCHECK_IMPLIES(!OwnsStringTables(), string_table_ == nullptr);
 
 #ifdef V8_COMPRESS_POINTERS
   external_pointer_table().TearDownSpace(
@@ -5408,13 +5439,6 @@ void Isolate::SetIsolateThreadLocals(Isolate* isolate,
   Sandbox::set_current(isolate ? isolate->isolate_group()->sandbox() : nullptr);
 #endif
 #endif  // V8_COMPRESS_POINTERS_IN_MULTIPLE_CAGES
-
-  if (isolate && isolate->main_thread_local_isolate()) {
-    WriteBarrier::SetForThread(
-        isolate->main_thread_local_heap()->marking_barrier());
-  } else {
-    WriteBarrier::SetForThread(nullptr);
-  }
 }
 
 Isolate::~Isolate() {
@@ -5437,7 +5461,7 @@ Isolate::~Isolate() {
   delete descriptor_lookup_cache_;
   descriptor_lookup_cache_ = nullptr;
 
-  delete isolate_data_.allocation_site_cache();
+  AllocationSiteCache::Delete(isolate_data_.allocation_site_cache());
   isolate_data_.set_allocation_site_cache(nullptr);
 
   delete load_stub_cache_;
@@ -5446,8 +5470,6 @@ Isolate::~Isolate() {
   store_stub_cache_ = nullptr;
   delete define_own_stub_cache_;
   define_own_stub_cache_ = nullptr;
-  delete has_stub_cache_;
-  has_stub_cache_ = nullptr;
 
   delete materialized_object_store_;
   materialized_object_store_ = nullptr;
@@ -6032,27 +6054,10 @@ void Isolate::AddCrashKeysForIsolateAndHeapPointers() {
   SET_CRASH_KEY("v8_isolate_address", reinterpret_cast<uintptr_t>(this));
   SET_CRASH_KEY("v8_ro_space_firstpage_address",
                 heap()->read_only_space()->FirstPageAddress());
-  SET_CRASH_KEY("v8_old_space_firstpage_address",
-                heap()->old_space()->FirstPageAddress());
-
-  if (heap()->code_range_base()) {
-    SET_CRASH_KEY("v8_code_range_base_address", heap()->code_range_base());
-  }
 
   if (heap()->code_space()->first_page()) {
     SET_CRASH_KEY("v8_code_space_firstpage_address",
                   heap()->code_space()->FirstPageAddress());
-  }
-
-  if (snapshot_available()) {
-    // TODO(cbruni): Implement strategy to infrequently collect this.
-    const uint32_t v8_snapshot_checksum_calculated = 0;
-    SET_CRASH_KEY("v8_snapshot_checksum_calculated",
-                  v8_snapshot_checksum_calculated);
-    const uint32_t v8_snapshot_checksum_expected =
-        Snapshot::GetExpectedChecksum(snapshot_blob());
-    SET_CRASH_KEY("v8_snapshot_checksum_expected",
-                  v8_snapshot_checksum_expected);
   }
 #undef SET_CRASH_KEY
 }
@@ -6270,14 +6275,13 @@ bool Isolate::Init(SnapshotData* startup_snapshot_data,
 
   compilation_cache_ = new CompilationCache(this);
   descriptor_lookup_cache_ = new DescriptorLookupCache();
-  isolate_data_.set_allocation_site_cache(new AllocationSiteCache());
+  isolate_data_.set_allocation_site_cache(AllocationSiteCache::New());
   global_handles_ = new GlobalHandles(this);
   eternal_handles_ = new EternalHandles();
   bootstrapper_ = new Bootstrapper(this);
   load_stub_cache_ = new StubCache(this);
   store_stub_cache_ = new StubCache(this);
   define_own_stub_cache_ = new StubCache(this);
-  has_stub_cache_ = new StubCache(this);
   materialized_object_store_ = new MaterializedObjectStore(this);
   regexp_stack_ = regexp::Stack::New();
   isolate_data_.set_regexp_static_result_offsets_vector(
@@ -6348,13 +6352,6 @@ bool Isolate::Init(SnapshotData* startup_snapshot_data,
 
   isolate_data_.has_lazy_closures_ = v8_flags.proto_assign_seq_lazy_func_opt;
 
-  if (use_shared_space_isolate && !is_shared_space_isolate() &&
-      use_shared_space_isolate->heap()
-          ->incremental_marking()
-          ->IsMajorMarking()) {
-    heap_.SetIsSharedMarkingFlag(true);
-  }
-
   // Set up the object heap.
   DCHECK(!heap_.HasBeenSetUp());
   heap_.SetUp(main_thread_local_heap());
@@ -6395,30 +6392,31 @@ bool Isolate::Init(SnapshotData* startup_snapshot_data,
 #endif  // V8_ENABLE_SANDBOX
   }
 
-  {
-    // LocalHeap initialization requires the TLS variable to be set already.
-    // However, we can't move SetIsolateThreadLocals here because the marking
-    // barrier isn't setup yet.
-    SetCurrentLocalHeapScope local_heap_scope(this);
-    isolate_group()->SetupReadOnlyHeap(this, read_only_snapshot_data,
-                                       can_rehash);
-    heap_.SetUpSpaces();
-  }
-
   DCHECK_EQ(this, Isolate::Current());
   PerIsolateThreadData* const current_data = CurrentPerIsolateThreadData();
   DCHECK_EQ(current_data->isolate(), this);
   SetIsolateThreadLocals(this, current_data);
 
+  isolate_group()->SetupReadOnlyHeap(this, read_only_snapshot_data, can_rehash);
+  heap_.SetUpSpaces();
+
+  // The main thread's marking barrier is now set up and installed, so write
+  // barriers may observe shared marking from here on.
+  if (use_shared_space_isolate && !is_shared_space_isolate() &&
+      use_shared_space_isolate->heap()
+          ->incremental_marking()
+          ->IsMajorMarking()) {
+    DCHECK(!isolate_data_.is_shared_marking());
+    heap_.SetIsSharedMarkingFlag(true);
+  }
+
   if (OwnsStringTables()) {
     string_table_ = std::make_unique<StringTable>(this);
-    string_forwarding_table_ = std::make_unique<StringForwardingTable>(this);
   } else {
     // Only refer to shared string table after attaching to the shared isolate.
     DCHECK(has_shared_space());
     DCHECK(!is_shared_space_isolate());
     DCHECK_NOT_NULL(string_table());
-    DCHECK_NOT_NULL(string_forwarding_table());
   }
 
 #ifdef V8_EXTERNAL_CODE_SPACE
@@ -6981,7 +6979,7 @@ bool Isolate::NeedsSourcePositions() const {
       v8_flags.log_ic || v8_flags.log_function_events ||
       v8_flags.heap_snapshot_on_oom ||
       // Dynamic conditions; changing any of these conditions triggers source
-      // position collection for the entire heap
+      // position collection for all finalized scripts
       // (CollectSourcePositionsForAllBytecodeArrays).
       is_profiling() || debug_->is_active() || v8_file_logger_->is_logging();
 }
@@ -7090,7 +7088,6 @@ void Isolate::UpdateProtectorsOnSetPrototype(
     DirectHandle<JSObject> object, DirectHandle<Object> new_prototype) {
   UpdateNoElementsProtectorOnSetPrototype(object);
   UpdateTypedArraySpeciesLookupChainProtectorOnSetPrototype(object);
-  UpdateNumberStringNotRegexpLikeProtectorOnSetPrototype(object);
   UpdateStringWrapperToPrimitiveProtectorOnSetPrototype(object, new_prototype);
 }
 
@@ -7101,24 +7098,6 @@ void Isolate::UpdateTypedArraySpeciesLookupChainProtectorOnSetPrototype(
   if (IsTypedArrayConstructor(*object) &&
       Protectors::IsTypedArraySpeciesLookupChainIntact(this)) {
     Protectors::InvalidateTypedArraySpeciesLookupChain(this);
-  }
-}
-
-void Isolate::UpdateNumberStringNotRegexpLikeProtectorOnSetPrototype(
-    DirectHandle<JSObject> object) {
-  if (!Protectors::IsNumberStringNotRegexpLikeIntact(this)) {
-    return;
-  }
-  // We need to protect the prototype chain of `Number.prototype` and
-  // `String.prototype`.
-  // Since `Object.prototype.__proto__` is not writable, we can assume it
-  // doesn't occur here. We detect `Number.prototype` and `String.prototype` by
-  // checking for a prototype that is a JSPrimitiveWrapper. This is a safe
-  // approximation. Using JSPrimitiveWrapper as prototype should be
-  // sufficiently rare.
-  DCHECK(!IsJSObjectPrototype(*object));
-  if (object->map()->is_prototype_map() && (IsJSPrimitiveWrapper(*object))) {
-    Protectors::InvalidateNumberStringNotRegexpLike(this);
   }
 }
 
@@ -7308,11 +7287,17 @@ void Isolate::UpdatePromiseHookProtector() {
 }
 
 void Isolate::PromiseHookStateUpdated() {
+#ifdef V8_ENABLE_PROMISE_HOOKS
   promise_hook_flags_ =
       (promise_hook_flags_ & PromiseHookFields::HasContextPromiseHook::kMask) |
       PromiseHookFields::HasIsolatePromiseHook::encode(promise_hook_) |
       PromiseHookFields::HasAsyncEventDelegate::encode(async_event_delegate_) |
       PromiseHookFields::IsDebugActive::encode(debug()->is_active());
+#else
+  promise_hook_flags_ =
+      PromiseHookFields::HasAsyncEventDelegate::encode(async_event_delegate_) |
+      PromiseHookFields::IsDebugActive::encode(debug()->is_active());
+#endif  // V8_ENABLE_PROMISE_HOOKS
 
   if (promise_hook_flags_ != 0) {
     UpdatePromiseHookProtector();
@@ -7765,6 +7750,7 @@ std::shared_ptr<bool> Isolate::cpp_heap_isolate_alive_token() const {
   return CppHeap::From(heap_.cpp_heap())->isolate_alive_token();
 }
 
+#ifdef V8_ENABLE_PROMISE_HOOKS
 void Isolate::SetPromiseHook(PromiseHook hook) {
   promise_hook_ = hook;
   PromiseHookStateUpdated();
@@ -7790,6 +7776,7 @@ void Isolate::RunPromiseHook(PromiseHookType type,
   DCHECK(promise_hook_ != nullptr);
   promise_hook_(type, v8::Utils::ToLocal(promise), v8::Utils::ToLocal(parent));
 }
+#endif  // V8_ENABLE_PROMISE_HOOKS
 
 void Isolate::OnAsyncFunctionSuspended(DirectHandle<JSPromise> promise,
                                        DirectHandle<JSPromise> parent,
@@ -8153,20 +8140,22 @@ void Isolate::CollectSourcePositionsForAllBytecodeArrays() {
   HandleScope scope(this);
   std::vector<Handle<SharedFunctionInfo>> sfis;
   {
-    HeapObjectIterator iterator(heap());
-    for (Tagged<HeapObject> obj = iterator.Next(); !obj.is_null();
-         obj = iterator.Next()) {
-      if (!IsSharedFunctionInfo(obj)) continue;
-      Tagged<SharedFunctionInfo> sfi = Cast<SharedFunctionInfo>(obj);
-      // If the script is a Smi, then the SharedFunctionInfo is in
-      // the process of being deserialized.
-      Tagged<Object> script = sfi->raw_script(kAcquireLoad);
-      if (IsSmi(script)) {
-        DCHECK_EQ(script, Smi::uninitialized_deserialization_value());
-        continue;
+    // Walk script_list() rather than the heap, so that SFIs of Scripts that are
+    // still being deserialized off-thread are skipped. Like the heap walk, hold
+    // a safepoint so that no background thread changes SFIs under us.
+    SafepointScope safepoint(this, kGlobalSafepointForSharedSpaceIsolate);
+    Script::Iterator script_iterator(this);
+    for (Tagged<Script> script = script_iterator.Next(); !script.is_null();
+         script = script_iterator.Next()) {
+      // Scripts without a valid source cannot be reparsed.
+      if (!script->HasValidSource()) continue;
+
+      SharedFunctionInfo::ScriptIterator sfi_iterator(this, script);
+      for (Tagged<SharedFunctionInfo> sfi = sfi_iterator.Next(); !sfi.is_null();
+           sfi = sfi_iterator.Next()) {
+        if (!sfi->CanCollectSourcePosition(this)) continue;
+        sfis.push_back(Handle<SharedFunctionInfo>(sfi, this));
       }
-      if (!sfi->CanCollectSourcePosition(this)) continue;
-      sfis.push_back(Handle<SharedFunctionInfo>(sfi, this));
     }
   }
   for (auto sfi : sfis) {
@@ -8267,15 +8256,26 @@ bool StackLimitCheck::HandleStackOverflowAndTerminationRequest() {
   return false;
 }
 
+namespace {
+// Guard {sp - gap} against unsigned underflow when a 32-bit stack sits below
+// {gap} (e.g. a low-placed secondary Wasm stack).
+bool StackBelowLimitWithGap(uintptr_t sp, uintptr_t gap, uintptr_t limit) {
+  return sp < gap || sp - gap < limit;
+}
+}  // namespace
+
 bool StackLimitCheck::JsHasOverflowed(uintptr_t gap) const {
   StackGuard* stack_guard = isolate_->stack_guard();
 #ifdef USE_SIMULATOR
   // The simulator uses a separate JS stack.
   Address jssp_address = Simulator::current(isolate_)->get_sp();
   uintptr_t jssp = static_cast<uintptr_t>(jssp_address);
-  if (jssp - gap < stack_guard->real_jslimit()) return true;
+  if (StackBelowLimitWithGap(jssp, gap, stack_guard->real_jslimit())) {
+    return true;
+  }
 #endif  // USE_SIMULATOR
-  return GetCurrentStackPosition() - gap < stack_guard->real_climit();
+  return StackBelowLimitWithGap(GetCurrentStackPosition(), gap,
+                                stack_guard->real_climit());
 }
 
 #if V8_ENABLE_WEBASSEMBLY
@@ -8301,12 +8301,14 @@ bool StackLimitCheck::WasmHasOverflowed(uintptr_t gap) const {
     // Use it if code is executed on the central stack.
     Address jssp_address = Simulator::current(isolate_)->get_sp();
     uintptr_t jssp = static_cast<uintptr_t>(jssp_address);
-    if (jssp - gap < stack_guard->real_jslimit()) return true;
+    if (StackBelowLimitWithGap(jssp, gap, stack_guard->real_jslimit())) {
+      return true;
+    }
 #endif  // USE_SIMULATOR
     sp = GetCurrentStackPosition();
     limit = stack_guard->real_climit();
   }
-  return sp - gap < limit;
+  return StackBelowLimitWithGap(sp, gap, limit);
 }
 
 bool StackLimitCheck::WasmGrowableStackHasOverflowed(uintptr_t gap) const {
@@ -8320,7 +8322,7 @@ bool StackLimitCheck::WasmGrowableStackHasOverflowed(uintptr_t gap) const {
 #endif
   DCHECK(active_stack->Contains(sp));
   uintptr_t limit = reinterpret_cast<uintptr_t>(active_stack->jslimit());
-  return sp - gap < limit;
+  return StackBelowLimitWithGap(sp, gap, limit);
 }
 #endif
 
@@ -8514,6 +8516,22 @@ void Isolate::RemoveCodeMemoryChunk(MutablePage* chunk) {
 #endif  // !defined(V8_TARGET_ARCH_ARM)
 }
 
+#if V8_ENABLE_WEBASSEMBLY
+wasm::LiftoffCompilationContext* Isolate::wasm_liftoff_context() {
+  DCHECK_EQ(thread_id(), base::ThreadId::Current());
+  if (!wasm_liftoff_context_) {
+    wasm_liftoff_context_ = std::make_unique<wasm::LiftoffCompilationContext>();
+  }
+  return wasm_liftoff_context_.get();
+}
+
+void Isolate::ReleaseWasmLiftoffContext() {
+  // Only called during Isolate teardown or in a Mark-Compact GC safepoint
+  // (CompileLazy runs under DisallowGarbageCollection on the Isolate thread).
+  wasm_liftoff_context_.reset();
+}
+#endif  // V8_ENABLE_WEBASSEMBLY
+
 #if V8_ENABLE_DRUMBRAKE
 void Isolate::initialize_wasm_execution_timer() {
   DCHECK(v8_flags.wasm_enable_exec_time_histograms &&
@@ -8555,7 +8573,7 @@ void Isolate::LocalsBlockListCacheRehash() {
   if (IsEphemeronHashTable(heap()->locals_block_list_cache())) {
     Tagged<EphemeronHashTable> cache =
         Cast<EphemeronHashTable>(heap()->locals_block_list_cache());
-    cache->Rehash();
+    cache->Rehash(this);
   }
 }
 void Isolate::LocalsBlockListCacheSet(
@@ -8762,8 +8780,7 @@ void Isolate::PrintNumberStringCacheStats(const char* comment,
 
 void Isolate::MarkContextSlotNotAssignedIsUnreliable() {
   if (is_context_slot_not_assigned_unreliable()) return;
-  context_slot_not_assigned_is_unreliable_.store(true,
-                                                 std::memory_order_relaxed);
+  is_context_slot_not_assigned_unreliable_ = true;
   // Abort any in-flight concurrent compilations that may have relied on
   // kNotAssigned and deoptimize existing optimized code.
   AbortConcurrentOptimization(BlockingBehavior::kBlock);

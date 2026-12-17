@@ -18,10 +18,15 @@
 #include "include/v8-profiler.h"
 #include "include/v8-script.h"
 #include "src/api/api-inl.h"
+#include "src/base/synchronization-point-support.h"
 #include "src/codegen/compilation-cache.h"
 #include "src/codegen/script-details.h"
 #include "src/compiler-dispatcher/optimizing-compile-dispatcher.h"
+#include "src/debug/debug-interface.h"
+#include "src/debug/debug.h"
 #include "src/heap/factory.h"
+#include "src/heap/heap-allocator.h"
+#include "src/heap/parked-scope.h"
 #ifdef V8_ENABLE_MAGLEV
 #include "src/maglev/maglev-concurrent-dispatcher.h"
 #endif
@@ -1062,217 +1067,293 @@ TEST_F(CompilerTest, ProfilerEnabledDuringBackgroundCompile) {
   cpu_profiler->StopProfiling(profile);
 }
 
-using BackgroundMergeTest = TestWithNativeContext;
+class BackgroundMergeTest : public TestWithNativeContext {
+ protected:
+  enum class GCMergeTiming {
+    kDuringBackgroundMerge,
+    kBetweenBackgroundAndForegroundMerge,
+  };
 
-// Tests that a GC during merge doesn't break the merge.
-TEST_F(BackgroundMergeTest, GCDuringMerge) {
-  v8_flags.verify_code_merge.Set(true);
+  void RunGCMergeTest(GCMergeTiming timing) {
+    v8_flags.verify_code_merge.Set(true);
 
-  HandleScope handle_scope(isolate());
-  const char* source =
-      // f is compiled eagerly thanks to the IIFE hack.
-      "f = (function f(x) {"
-      "  let b = x;"
-      // f is compiled eagerly, so g's SFI exists. But, it is not compiled.
-      "  return function g() {"
-      // g isn't compiled, so h's SFI does not exist.
-      "    return function h() {"
-      "      return b;"
-      "    }"
-      "  }"
-      "})";
-  IndirectHandle<String> source_string =
-      isolate()->factory()->NewStringFromUtf8(source).ToHandleChecked();
+    HandleScope handle_scope(isolate());
+    const char* source =
+        // f is compiled eagerly thanks to the IIFE hack.
+        "f = (function f(x) {"
+        "  let b = x;"
+        // f is compiled eagerly, so g's SFI exists. But, it is not compiled.
+        "  return function g() {"
+        // g isn't compiled, so h's SFI does not exist.
+        "    return function h() {"
+        "      return b;"
+        "    }"
+        "  }"
+        "})";
+    IndirectHandle<String> source_string =
+        isolate()->factory()->NewStringFromUtf8(source).ToHandleChecked();
 
-  const int kTopLevelId = 0;
-  const int kFId = 1;
-  const int kGId = 2;
-  const int kHId = 3;
+    const int kTopLevelId = 0;
+    const int kFId = 1;
+    const int kGId = 2;
+    const int kHId = 3;
 
-  // Compile the script once to warm up the compilation cache.
-  IndirectHandle<JSFunction> old_g;
-  ([&]() V8_NOINLINE {
-    // Compile in a new handle scope inside a non-inlined function, so that the
-    // script can die while select inner functions stay alive.
-    HandleScope scope(isolate());
-    ScriptCompiler::CompilationDetails compilation_details;
-    DirectHandle<SharedFunctionInfo> top_level_sfi =
-        Compiler::GetSharedFunctionInfoForScript(
-            isolate(), source_string, ScriptDetails(),
-            v8::ScriptCompiler::kNoCompileOptions,
-            ScriptCompiler::kNoCacheNoReason, NOT_NATIVES_CODE,
-            &compilation_details)
-            .ToHandleChecked();
+    // Compile the script once to warm up the compilation cache.
+    IndirectHandle<JSFunction> old_g;
+    ([&]() V8_NOINLINE {
+      // Compile in a new handle scope inside a non-inlined function, so that
+      // the script can die while select inner functions stay alive.
+      HandleScope scope(isolate());
+      ScriptCompiler::CompilationDetails compilation_details;
+      DirectHandle<SharedFunctionInfo> top_level_sfi =
+          Compiler::GetSharedFunctionInfoForScript(
+              isolate(), source_string, ScriptDetails(),
+              v8::ScriptCompiler::kNoCompileOptions,
+              ScriptCompiler::kNoCacheNoReason, NOT_NATIVES_CODE,
+              &compilation_details)
+              .ToHandleChecked();
+
+      {
+        Tagged<Script> script = Cast<Script>(top_level_sfi->script());
+        CHECK(!script->infos()->get(kTopLevelId).IsCleared());
+        CHECK(!script->infos()->get(kFId).IsCleared());
+        CHECK(!script->infos()->get(kGId).IsCleared());
+        // h in the script infos list was never initialized by the compilation,
+        // so it's the default value for a WeakFixedArray, which is `undefined`.
+        CHECK(Is<Undefined>(script->infos()->get(kHId)));
+      }
+
+      DirectHandle<JSFunction> top_level =
+          Factory::JSFunctionBuilder{isolate(), top_level_sfi,
+                                     isolate()->native_context()}
+              .Build();
+
+      DirectHandle<JSObject> global(isolate()->context()->global_object(),
+                                    isolate());
+      Execution::CallScript(isolate(), top_level, global,
+                            isolate()->factory()->empty_fixed_array())
+          .Check();
+
+      DirectHandle<JSFunction> f = Cast<JSFunction>(
+          JSObject::GetProperty(isolate(), global, "f").ToHandleChecked());
+
+      CHECK(f->is_compiled(isolate()));
+
+      // Execute f to get g's SFI (no g bytecode yet)
+      IndirectHandle<JSFunction> g = Cast<JSFunction>(
+          Execution::Call(isolate(), f, global, {}).ToHandleChecked());
+      CHECK(!g->is_compiled(isolate()));
+
+      // Execute g's SFI to initialize g's bytecode, and to get h.
+      DirectHandle<JSFunction> h = Cast<JSFunction>(
+          Execution::Call(isolate(), g, global, {}).ToHandleChecked());
+      CHECK(g->is_compiled(isolate()));
+      CHECK(!h->is_compiled(isolate()));
+
+      CHECK_EQ(top_level->shared()->function_literal_id(kRelaxedLoad),
+               kTopLevelId);
+      CHECK_EQ(f->shared()->function_literal_id(kRelaxedLoad), kFId);
+      CHECK_EQ(g->shared()->function_literal_id(kRelaxedLoad), kGId);
+      CHECK_EQ(h->shared()->function_literal_id(kRelaxedLoad), kHId);
+
+      // Age everything so that subsequent GCs can pick it up if possible.
+      SharedFunctionInfo::EnsureOldForTesting(top_level->shared());
+      SharedFunctionInfo::EnsureOldForTesting(f->shared());
+      SharedFunctionInfo::EnsureOldForTesting(g->shared());
+      SharedFunctionInfo::EnsureOldForTesting(h->shared());
+
+      old_g = scope.CloseAndEscape(g);
+    })();
+
+    IndirectHandle<Script> old_script(Cast<Script>(old_g->shared()->script()),
+                                      isolate());
+
+    // Make sure bytecode is cleared...
+    for (int i = 0; i < 3; ++i) {
+      // We need to invoke GC without stack, otherwise some objects may not be
+      // reclaimed because of conservative stack scanning.
+      DisableConservativeStackScanningScopeForTesting no_stack_scanning(
+          isolate()->heap());
+      InvokeMajorGC();
+    }
+    CHECK(!old_g->is_compiled(isolate()));
+
+    // The top-level script should now be dead.
+    CHECK(old_script->infos()->get(kTopLevelId).IsCleared());
+    // f should still be alive by global reference.
+    CHECK(!old_script->infos()->get(kFId).IsCleared());
+    // g should be kept alive by our old_g handle.
+    CHECK(!old_script->infos()->get(kGId).IsCleared());
+    // h should be dead since g's bytecode was flushed.
+    CHECK(old_script->infos()->get(kHId).IsCleared());
+
+    // Copy the old_script_infos WeakFixedArray, so that we can inspect it after
+    // the merge mutated the original.
+    DirectHandle<WeakFixedArray> unmutated_old_script_list =
+        isolate()->factory()->CopyWeakFixedArray(
+            direct_handle(old_script->infos(), isolate()));
 
     {
-      Tagged<Script> script = Cast<Script>(top_level_sfi->script());
-      CHECK(!script->infos()->get(kTopLevelId).IsCleared());
-      CHECK(!script->infos()->get(kFId).IsCleared());
-      CHECK(!script->infos()->get(kGId).IsCleared());
-      // h in the script infos list was never initialized by the compilation, so
-      // it's the default value for a WeakFixedArray, which is `undefined`.
-      CHECK(Is<Undefined>(script->infos()->get(kHId)));
-    }
+      HandleScope scope(isolate());
+      ScriptStreamingData streamed_source(
+          std::make_unique<DummySourceStream>(source),
+          v8::ScriptCompiler::StreamedSource::UTF8);
+      ScriptCompiler::CompilationDetails details;
+      streamed_source.task = std::make_unique<i::BackgroundCompileTask>(
+          &streamed_source, isolate(), ScriptType::kClassic,
+          ScriptCompiler::CompileOptions::kNoCompileOptions, &details);
 
-    DirectHandle<JSFunction> top_level =
-        Factory::JSFunctionBuilder{isolate(), top_level_sfi,
-                                   isolate()->native_context()}
-            .Build();
+      streamed_source.task->RunOnMainThread(isolate());
 
-    DirectHandle<JSObject> global(isolate()->context()->global_object(),
-                                  isolate());
-    Execution::CallScript(isolate(), top_level, global,
-                          isolate()->factory()->empty_fixed_array())
-        .Check();
+      DirectHandle<SharedFunctionInfo> top_level_sfi;
+      {
+        // Use a manual GC scope, because we want to test a GC in a very precise
+        // spot in the merge.
+        ManualGCScope manual_gc(isolate());
+        // There's one more reference to the old_g -- clear it so that nothing
+        // is keeping it alive
+        CHECK(!old_script->infos()->get(kGId).IsCleared());
+        CHECK(!unmutated_old_script_list->get(kGId).IsCleared());
+        old_g.PatchValue({});
+        CHECK(!old_script->infos()->get(kFId).IsCleared());
 
-    DirectHandle<JSFunction> f = Cast<JSFunction>(
-        JSObject::GetProperty(isolate(), global, "f").ToHandleChecked());
+        DirectHandle<SharedFunctionInfo> unmerged_sfi =
+            streamed_source.task
+                ->FinalizeScript(isolate(), source_string, ScriptDetails(), {})
+                .ToHandleChecked();
+        DirectHandle<Script> new_script(Cast<Script>(unmerged_sfi->script()),
+                                        isolate());
 
-    CHECK(f->is_compiled(isolate()));
+        BackgroundMergeTask merge;
+        merge.SetUpOnMainThread(isolate(), old_script);
 
-    // Execute f to get g's SFI (no g bytecode yet)
-    IndirectHandle<JSFunction> g = Cast<JSFunction>(
-        Execution::Call(isolate(), f, global, {}).ToHandleChecked());
-    CHECK(!g->is_compiled(isolate()));
+        if (timing == GCMergeTiming::kDuringBackgroundMerge) {
+          base::SynchronizationPointSupport::Get()->RequestBlockAt(
+              "BackgroundMerge_BG_FORWARD_POINTERS",
+              base::TimeDelta::FromSeconds(10));
+        }
 
-    // Execute g's SFI to initialize g's bytecode, and to get h.
-    DirectHandle<JSFunction> h = Cast<JSFunction>(
-        Execution::Call(isolate(), g, global, {}).ToHandleChecked());
-    CHECK(g->is_compiled(isolate()));
-    CHECK(!h->is_compiled(isolate()));
+        class OffThreadMerge final : public base::Thread {
+         public:
+          OffThreadMerge(Isolate* isolate, BackgroundMergeTask* merge,
+                         DirectHandle<Script> new_script)
+              : base::Thread(base::Thread::Options("OffThreadMerge")),
+                isolate_(isolate),
+                merge_(merge),
+                persistent_handles_(isolate->NewPersistentHandles()),
+                new_script_(persistent_handles_->NewHandle(*new_script)) {}
+          void Run() override {
+            LocalIsolate local_isolate(isolate_, ThreadKind::kBackground);
+            UnparkedScope unparked_scope(&local_isolate);
+            LocalHandleScope handle_scope(local_isolate.heap());
+            local_isolate.heap()->AttachPersistentHandles(
+                std::move(persistent_handles_));
+            DirectHandle<Script> script =
+                direct_handle(*new_script_, local_isolate.heap());
+            persistent_handles_ =
+                local_isolate.heap()->DetachPersistentHandles();
+            merge_->BeginMergeInBackground(&local_isolate, script);
+          }
 
-    CHECK_EQ(top_level->shared()->function_literal_id(kRelaxedLoad),
-             kTopLevelId);
-    CHECK_EQ(f->shared()->function_literal_id(kRelaxedLoad), kFId);
-    CHECK_EQ(g->shared()->function_literal_id(kRelaxedLoad), kGId);
-    CHECK_EQ(h->shared()->function_literal_id(kRelaxedLoad), kHId);
+         private:
+          Isolate* isolate_;
+          BackgroundMergeTask* merge_;
+          std::unique_ptr<PersistentHandles> persistent_handles_;
+          IndirectHandle<Script> new_script_;
+        };
 
-    // Age everything so that subsequent GCs can pick it up if possible.
-    SharedFunctionInfo::EnsureOldForTesting(top_level->shared());
-    SharedFunctionInfo::EnsureOldForTesting(f->shared());
-    SharedFunctionInfo::EnsureOldForTesting(g->shared());
-    SharedFunctionInfo::EnsureOldForTesting(h->shared());
+        OffThreadMerge merge_thread(isolate(), &merge, new_script);
+        CHECK(merge_thread.Start());
 
-    old_g = scope.CloseAndEscape(g);
-  })();
+        if (timing == GCMergeTiming::kDuringBackgroundMerge) {
+          CHECK(base::SynchronizationPointSupport::Get()->WaitUntilBlocked(
+              "BackgroundMerge_BG_FORWARD_POINTERS",
+              base::TimeDelta::FromSeconds(10)));
 
-  IndirectHandle<Script> old_script(Cast<Script>(old_g->shared()->script()),
+          InvokeMajorGC();
+
+          CHECK(base::SynchronizationPointSupport::Get()->Resume(
+              "BackgroundMerge_BG_FORWARD_POINTERS"));
+          merge_thread.Join();
+        } else {
+          merge_thread.Join();
+          InvokeMajorGC();
+        }
+
+        top_level_sfi = merge.CompleteMergeInForeground(isolate(), new_script);
+        CHECK(!old_script->infos()->get(kFId).IsCleared());
+      }
+
+      CHECK_EQ(top_level_sfi->script(), *old_script);
+
+      DirectHandle<JSFunction> top_level =
+          Factory::JSFunctionBuilder{isolate(), top_level_sfi,
+                                     isolate()->native_context()}
+              .Build();
+
+      DirectHandle<JSObject> global(isolate()->context()->global_object(),
                                     isolate());
 
-  // Make sure bytecode is cleared...
-  for (int i = 0; i < 3; ++i) {
-    // We need to invoke GC without stack, otherwise some objects may not be
-    // reclaimed because of conservative stack scanning.
-    DisableConservativeStackScanningScopeForTesting no_stack_scanning(
-        isolate()->heap());
-    InvokeMajorGC();
-  }
-  CHECK(!old_g->is_compiled(isolate()));
+      DirectHandle<JSFunction> f = Cast<JSFunction>(
+          JSObject::GetProperty(isolate(), global, "f").ToHandleChecked());
 
-  // The top-level script should now be dead.
-  CHECK(old_script->infos()->get(kTopLevelId).IsCleared());
-  // f should still be alive by global reference.
-  CHECK(!old_script->infos()->get(kFId).IsCleared());
-  // g should be kept alive by our old_g handle.
-  CHECK(!old_script->infos()->get(kGId).IsCleared());
-  // h should be dead since g's bytecode was flushed.
-  CHECK(old_script->infos()->get(kHId).IsCleared());
+      // f should normally be compiled (with the old shared function info but
+      // the new bytecode). However, the extra GCs in finalization might cause
+      // it to be flushed, so we can't guarantee this check.
+      // CHECK(f->is_compiled(isolate()));
 
-  // Copy the old_script_infos WeakFixedArray, so that we can inspect it after
-  // the merge mutated the original.
-  DirectHandle<WeakFixedArray> unmutated_old_script_list =
-      isolate()->factory()->CopyWeakFixedArray(
-          direct_handle(old_script->infos(), isolate()));
+      // Execute f to get g's SFI (no g bytecode yet)
+      DirectHandle<JSFunction> g = Cast<JSFunction>(
+          Execution::Call(isolate(), f, global, {}).ToHandleChecked());
+      CHECK(!g->is_compiled(isolate()));
 
-  {
-    HandleScope scope(isolate());
-    ScriptStreamingData streamed_source(
-        std::make_unique<DummySourceStream>(source),
-        v8::ScriptCompiler::StreamedSource::UTF8);
-    ScriptCompiler::CompilationDetails details;
-    streamed_source.task = std::make_unique<i::BackgroundCompileTask>(
-        &streamed_source, isolate(), ScriptType::kClassic,
-        ScriptCompiler::CompileOptions::kNoCompileOptions, &details);
+      // Execute g's SFI to initialize g's bytecode, and to get h.
+      DirectHandle<JSFunction> h = Cast<JSFunction>(
+          Execution::Call(isolate(), g, global, {}).ToHandleChecked());
+      CHECK(g->is_compiled(isolate()));
+      CHECK(!h->is_compiled(isolate()));
 
-    streamed_source.task->RunOnMainThread(isolate());
+      CHECK_EQ(top_level->shared()->function_literal_id(kRelaxedLoad),
+               kTopLevelId);
+      CHECK_EQ(f->shared()->function_literal_id(kRelaxedLoad), kFId);
+      CHECK_EQ(g->shared()->function_literal_id(kRelaxedLoad), kGId);
+      CHECK_EQ(h->shared()->function_literal_id(kRelaxedLoad), kHId);
 
-    DirectHandle<SharedFunctionInfo> top_level_sfi;
-    {
-      // Use a manual GC scope, because we want to test a GC in a very precise
-      // spot in the merge.
-      ManualGCScope manual_gc(isolate());
-      // There's one more reference to the old_g -- clear it so that nothing is
-      // keeping it alive
-      CHECK(!old_script->infos()->get(kGId).IsCleared());
-      CHECK(!unmutated_old_script_list->get(kGId).IsCleared());
-      old_g.PatchValue({});
-      CHECK(!old_script->infos()->get(kFId).IsCleared());
+      CHECK_EQ(top_level->shared()->script(), *old_script);
+      CHECK_EQ(f->shared()->script(), *old_script);
+      CHECK_EQ(g->shared()->script(), *old_script);
+      CHECK_EQ(h->shared()->script(), *old_script);
 
-      BackgroundMergeTask::ForceGCDuringNextMergeForTesting();
+      CHECK_EQ(MakeWeak(top_level->shared()),
+               old_script->infos()->get(kTopLevelId));
+      CHECK_EQ(MakeWeak(f->shared()), old_script->infos()->get(kFId));
+      CHECK_EQ(MakeWeak(g->shared()), old_script->infos()->get(kGId));
+      CHECK_EQ(MakeWeak(h->shared()), old_script->infos()->get(kHId));
 
-      top_level_sfi = streamed_source.task
-                          ->FinalizeScript(isolate(), source_string,
-                                           ScriptDetails(), old_script)
-                          .ToHandleChecked();
-      CHECK(!old_script->infos()->get(kFId).IsCleared());
+      // The old top-level died, so we have a new one.
+      CHECK_NE(MakeWeak(top_level->shared()),
+               unmutated_old_script_list->get(kTopLevelId));
+      // The old f was still alive, so it's the same.
+      CHECK_EQ(MakeWeak(f->shared()), unmutated_old_script_list->get(kFId));
+      // The old g was still alive, so it's the same.
+      CHECK_EQ(MakeWeak(g->shared()), unmutated_old_script_list->get(kGId));
+      // The old h died, so it's different.
+      CHECK_NE(MakeWeak(h->shared()), unmutated_old_script_list->get(kHId));
     }
-
-    CHECK_EQ(top_level_sfi->script(), *old_script);
-
-    DirectHandle<JSFunction> top_level =
-        Factory::JSFunctionBuilder{isolate(), top_level_sfi,
-                                   isolate()->native_context()}
-            .Build();
-
-    DirectHandle<JSObject> global(isolate()->context()->global_object(),
-                                  isolate());
-
-    DirectHandle<JSFunction> f = Cast<JSFunction>(
-        JSObject::GetProperty(isolate(), global, "f").ToHandleChecked());
-
-    // f should normally be compiled (with the old shared function info but the
-    // new bytecode). However, the extra GCs in finalization might cause it to
-    // be flushed, so we can't guarantee this check.
-    // CHECK(f->is_compiled(isolate()));
-
-    // Execute f to get g's SFI (no g bytecode yet)
-    DirectHandle<JSFunction> g = Cast<JSFunction>(
-        Execution::Call(isolate(), f, global, {}).ToHandleChecked());
-    CHECK(!g->is_compiled(isolate()));
-
-    // Execute g's SFI to initialize g's bytecode, and to get h.
-    DirectHandle<JSFunction> h = Cast<JSFunction>(
-        Execution::Call(isolate(), g, global, {}).ToHandleChecked());
-    CHECK(g->is_compiled(isolate()));
-    CHECK(!h->is_compiled(isolate()));
-
-    CHECK_EQ(top_level->shared()->function_literal_id(kRelaxedLoad),
-             kTopLevelId);
-    CHECK_EQ(f->shared()->function_literal_id(kRelaxedLoad), kFId);
-    CHECK_EQ(g->shared()->function_literal_id(kRelaxedLoad), kGId);
-    CHECK_EQ(h->shared()->function_literal_id(kRelaxedLoad), kHId);
-
-    CHECK_EQ(top_level->shared()->script(), *old_script);
-    CHECK_EQ(f->shared()->script(), *old_script);
-    CHECK_EQ(g->shared()->script(), *old_script);
-    CHECK_EQ(h->shared()->script(), *old_script);
-
-    CHECK_EQ(MakeWeak(top_level->shared()),
-             old_script->infos()->get(kTopLevelId));
-    CHECK_EQ(MakeWeak(f->shared()), old_script->infos()->get(kFId));
-    CHECK_EQ(MakeWeak(g->shared()), old_script->infos()->get(kGId));
-    CHECK_EQ(MakeWeak(h->shared()), old_script->infos()->get(kHId));
-
-    // The old top-level died, so we have a new one.
-    CHECK_NE(MakeWeak(top_level->shared()),
-             unmutated_old_script_list->get(kTopLevelId));
-    // The old f was still alive, so it's the same.
-    CHECK_EQ(MakeWeak(f->shared()), unmutated_old_script_list->get(kFId));
-    // The old g was still alive, so it's the same.
-    CHECK_EQ(MakeWeak(g->shared()), unmutated_old_script_list->get(kGId));
-    // The old h died, so it's different.
-    CHECK_NE(MakeWeak(h->shared()), unmutated_old_script_list->get(kHId));
   }
+};
+
+// Tests that a GC mid-background-merge (at a safepoint sync point) doesn't
+// break the merge.
+TEST_F(BackgroundMergeTest, GCDuringMerge) {
+  RunGCMergeTest(GCMergeTiming::kDuringBackgroundMerge);
+}
+
+// Tests that a GC between background and foreground merge doesn't break the
+// merge (runs in all builds, including release builds without test-only sync
+// points).
+TEST_F(BackgroundMergeTest, GCBetweenBackgroundAndForegroundMerge) {
+  RunGCMergeTest(GCMergeTiming::kBetweenBackgroundAndForegroundMerge);
 }
 
 TEST_F(BackgroundMergeTest, MergeWithEval) {
@@ -1323,6 +1404,230 @@ TEST_F(BackgroundMergeTest, MergeWithEval) {
   streamed_source.task->RunOnMainThread(isolate());
   streamed_source.task->FinalizeScript(isolate(), source_string,
                                        ScriptDetails(), old_script);
+}
+
+#ifdef V8_ENABLE_ALLOCATION_TIMEOUT
+// Regression test: if a cached top-level SFI was flushed (clearing the
+// CompilationCacheScript primary value) and then lazily recompiled via a held
+// v8::Script handle, GetSharedFunctionInfoForStreamedScript still enters
+// BackgroundCompileTask::FinalizeScript with the cached Script. Because
+// BeginMergeInBackground sees old_toplevel_sfi as already compiled, it does not
+// track it for CopyFrom, and BackgroundCompileTask::is_compiled_scope_ only
+// pins the background-compiled top-level SFI's bytecode. A force-flushing GC
+// during finalization (e.g. --stress-flush-code / last-resort GC during
+// FinalizeUnoptimizedScriptCompilation) can then flush old_toplevel_sfi,
+// causing FinalizeScript / GetSharedFunctionInfoForStreamedScript to return an
+// uncompiled top-level SFI.
+TEST_F(BackgroundMergeTest,
+       FinalizeScriptKeepsMergedToplevelSfiCompiledAcrossGC) {
+  FLAG_VALUE_SCOPE(flush_bytecode, true);
+  FLAG_VALUE_SCOPE(flush_baseline_code, true);
+  FLAG_VALUE_SCOPE(verify_code_merge, true);
+  FLAG_VALUE_SCOPE(stress_background_compile, false);
+
+  const char* source =
+      "var v = 42;\n"
+      "function f1() { return v + 1; }\n"
+      "function f2() { return v + 2; }\n"
+      "function f3() { return v + 3; }\n"
+      "globalThis.keep = f1;\n";
+  const char* url = "http://example.com/finalize_merged_toplevel_flush.js";
+
+  v8::Local<v8::Context> ctx = v8_isolate()->GetCurrentContext();
+  v8::Global<v8::Script> kept_script;
+  int old_script_id = 0;
+  IndirectHandle<WeakFixedArray> script_holder =
+      isolate()->factory()->NewWeakFixedArray(1);
+  {
+    v8::HandleScope hs(v8_isolate());
+    v8::ScriptOrigin origin(NewString(url));
+    v8::Local<v8::Script> script =
+        v8::Script::Compile(ctx, NewString(source), &origin).ToLocalChecked();
+    old_script_id = script->GetUnboundScript()->ScriptId();
+    CHECK(!script->Run(ctx).IsEmpty());
+    kept_script.Reset(v8_isolate(), script);
+
+    Tagged<SharedFunctionInfo> top_sfi =
+        Cast<JSFunction>(*Utils::OpenDirectHandle(*script))->shared();
+    script_holder->set(0, MakeWeak(top_sfi->script()));
+    SharedFunctionInfo::EnsureOldForTesting(top_sfi);
+  }
+
+  // Flush old_toplevel_sfi's bytecode and age CompilationCacheScript so the
+  // cache entry's primary value becomes undefined (partial cache hit) while
+  // kept_script keeps old_toplevel_sfi alive.
+  for (int i = 0; i < 3; ++i) {
+    DisableConservativeStackScanningScopeForTesting no_css(isolate()->heap());
+    InvokeMajorGC();
+  }
+  {
+    DisallowGarbageCollection no_gc;
+    Tagged<Script> old_script =
+        Cast<Script>(script_holder->get(0).GetHeapObjectAssumeWeak());
+    Tagged<SharedFunctionInfo> old_top =
+        Cast<SharedFunctionInfo>(old_script->infos()
+                                     ->get(kFunctionLiteralIdTopLevel)
+                                     .GetHeapObjectAssumeWeak());
+    CHECK(!old_top->is_compiled());
+  }
+
+  // Stream-compile in the background before arming allocation GCs, then lazily
+  // recompile old_toplevel_sfi via kept_script->Run() (without repopulating
+  // CompilationCacheScript's primary value).
+  {
+    v8::HandleScope hs(v8_isolate());
+    v8::ScriptCompiler::StreamedSource streamed_source(
+        std::make_unique<DummySourceStream>(source),
+        v8::ScriptCompiler::StreamedSource::UTF8);
+    std::unique_ptr<v8::ScriptCompiler::ScriptStreamingTask> task(
+        v8::ScriptCompiler::StartStreaming(v8_isolate(), &streamed_source));
+    StreamerThread::StartThreadForTaskAndJoin(task.get());
+
+    CHECK(!kept_script.Get(v8_isolate())->Run(ctx).IsEmpty());
+    {
+      DisallowGarbageCollection no_gc;
+      Tagged<Script> old_script =
+          Cast<Script>(script_holder->get(0).GetHeapObjectAssumeWeak());
+      Tagged<SharedFunctionInfo> old_top =
+          Cast<SharedFunctionInfo>(old_script->infos()
+                                       ->get(kFunctionLiteralIdTopLevel)
+                                       .GetHeapObjectAssumeWeak());
+      CHECK(old_top->is_compiled());
+    }
+
+    IndirectHandle<String> source_string =
+        isolate()->factory()->NewStringFromUtf8(source).ToHandleChecked();
+    ScriptDetails script_details(
+        isolate()->factory()->NewStringFromUtf8(url).ToHandleChecked());
+
+    // Arm force-flushing allocation GCs right before finalizing so GC fires
+    // during CompleteMergeInForeground / FinalizeUnoptimizedScriptCompilation
+    // while old_toplevel_sfi has no IsCompiledScope unless FinalizeScript pins
+    // it (or recompiles it if already flushed).
+    FLAG_VALUE_SCOPE(stress_flush_code, true);
+    FLAG_VALUE_SCOPE(stress_lazy, true);
+    FLAG_VALUE_SCOPE(gc_global, true);
+    FLAG_VALUE_SCOPE(random_gc_interval, 0);
+    HeapAllocator::SetAllocationGcInterval(1);
+    isolate()->heap()->set_allocation_timeout(1);
+
+    IsCompiledScope is_compiled_scope;
+    ScriptCompiler::CompilationDetails details;
+    DirectHandle<SharedFunctionInfo> merged_sfi =
+        Compiler::GetSharedFunctionInfoForStreamedScript(
+            isolate(), source_string, script_details, streamed_source.impl(),
+            &is_compiled_scope, &details)
+            .ToHandleChecked();
+
+    HeapAllocator::SetAllocationGcInterval(v8_flags.gc_interval);
+    isolate()->heap()->ResetAllocationTimeouts();
+
+    EXPECT_EQ(old_script_id, Cast<Script>(merged_sfi->script())->id());
+    EXPECT_TRUE(is_compiled_scope.is_compiled());
+    EXPECT_TRUE(merged_sfi->is_compiled());
+    EXPECT_TRUE(merged_sfi->HasScopeInfo());
+  }
+}
+#endif  // V8_ENABLE_ALLOCATION_TIMEOUT
+
+// Regression test (cf. crbug.com/589215594): if a cached Script has an
+// uncompiled, ScopeInfo-less top-level SFI with a DebugInfo,
+// CompleteMergeInForeground skips CopyFrom.
+// BackgroundCompileTask::FinalizeScript must compile the top-level SFI on the
+// main thread instead of returning an uncompiled ScopeInfo-less SFI.
+TEST_F(BackgroundMergeTest,
+       FinalizeScriptAfterFailedToplevelCompileWithDebugInfo) {
+  FLAG_VALUE_SCOPE(flush_bytecode, true);
+  FLAG_VALUE_SCOPE(flush_baseline_code, true);
+  FLAG_VALUE_SCOPE(verify_code_merge, true);
+  FLAG_VALUE_SCOPE(stress_background_compile, false);
+
+  const char* source =
+      "let lex_a = 10;\n"
+      "let lex_b = 20;\n"
+      "function keep() { return lex_a + lex_b; }\n"
+      "globalThis.keep = keep;\n";
+  const char* url = "http://example.com/finalize_failed_toplevel_debug.js";
+
+  v8::Local<v8::Context> ctx = v8_isolate()->GetCurrentContext();
+  IndirectHandle<WeakFixedArray> script_holder =
+      isolate()->factory()->NewWeakFixedArray(1);
+  {
+    v8::HandleScope hs(v8_isolate());
+    v8::ScriptOrigin origin(NewString(url));
+    v8::Local<v8::Script> script =
+        v8::Script::Compile(ctx, NewString(source), &origin).ToLocalChecked();
+    CHECK(!script->Run(ctx).IsEmpty());
+    DirectHandle<SharedFunctionInfo> top_sfi(
+        Cast<JSFunction>(*Utils::OpenDirectHandle(*script))->shared(),
+        isolate());
+    script_holder->set(0, MakeWeak(top_sfi->script()));
+    SharedFunctionInfo::EnsureOldForTesting(*top_sfi);
+  }
+
+  for (int i = 0; i < 3; ++i) {
+    DisableConservativeStackScanningScopeForTesting no_css(isolate()->heap());
+    InvokeMajorGC();
+  }
+
+  // Trigger a failed main-thread CompileToplevel on old_script so infos()[0]
+  // holds a fresh uncompiled, ScopeInfo-less top-level SFI.
+  {
+    FLAG_VALUE_SCOPE(stress_lazy_compilation, 1);
+    v8::HandleScope hs(v8_isolate());
+    v8::TryCatch try_catch(v8_isolate());
+    v8::ScriptOrigin origin(NewString(url));
+    CHECK(v8::Script::Compile(ctx, NewString(source), &origin).IsEmpty());
+    CHECK(try_catch.HasCaught());
+  }
+
+  // Attach a DebugInfo (e.g. via Debug::GetOrCreateDebugInfo / debugging_id) to
+  // the uncompiled top-level SFI while passing old_script directly to
+  // FinalizeScript.
+  v8::debug::DebugDelegate debug_delegate;
+  v8::debug::SetDebugDelegate(v8_isolate(), &debug_delegate);
+  int32_t old_unique_id = 0;
+  {
+    HandleScope hs(isolate());
+    IndirectHandle<Script> old_script(
+        Cast<Script>(script_holder->get(0).GetHeapObjectAssumeWeak()),
+        isolate());
+    DirectHandle<SharedFunctionInfo> failed_top(
+        Cast<SharedFunctionInfo>(old_script->infos()
+                                     ->get(kFunctionLiteralIdTopLevel)
+                                     .GetHeapObjectAssumeWeak()),
+        isolate());
+    CHECK(!failed_top->is_compiled());
+    CHECK(!failed_top->HasScopeInfo());
+    old_unique_id = failed_top->unique_id();
+    isolate()->debug()->IsBlackboxed(failed_top);
+    CHECK(failed_top->HasDebugInfo(isolate()));
+
+    IndirectHandle<String> source_string =
+        isolate()->factory()->NewStringFromUtf8(source).ToHandleChecked();
+    ScriptStreamingData streamed_source(
+        std::make_unique<DummySourceStream>(source),
+        v8::ScriptCompiler::StreamedSource::UTF8);
+    ScriptCompiler::CompilationDetails details;
+    streamed_source.task = std::make_unique<i::BackgroundCompileTask>(
+        &streamed_source, isolate(), ScriptType::kClassic,
+        ScriptCompiler::CompileOptions::kNoCompileOptions, &details);
+    streamed_source.task->RunOnMainThread(isolate());
+
+    DirectHandle<SharedFunctionInfo> finalized =
+        streamed_source.task
+            ->FinalizeScript(isolate(), source_string, ScriptDetails(),
+                             old_script)
+            .ToHandleChecked();
+    EXPECT_EQ(*failed_top, *finalized);
+    EXPECT_TRUE(finalized->is_compiled());
+    EXPECT_TRUE(finalized->HasScopeInfo());
+    EXPECT_TRUE(finalized->needs_script_context());
+    EXPECT_TRUE(finalized->HasDebugInfo(isolate()));
+    EXPECT_EQ(old_unique_id, finalized->unique_id());
+  }
+
+  v8::debug::SetDebugDelegate(v8_isolate(), nullptr);
 }
 
 }  // namespace internal

@@ -511,6 +511,21 @@ TEST_F(TurboshaftInstructionSelectorTest, Int32AddConstantAsLeaSingle) {
   EXPECT_TRUE(s[0]->InputAt(1)->IsImmediate());
 }
 
+TEST_F(TurboshaftInstructionSelectorTest,
+       Int32AddTruncatedConstantAndBitcastConstantAsLea) {
+  StreamBuilder m(this, MachineType::Int32());
+  OpIndex const lhs = m.TruncateWord64ToWord32(m.Int64Constant(42));
+  OpIndex const rhs = m.BitcastFloat32ToWord32(m.Float32Constant(1.5f));
+  m.Return(m.Word32Add(lhs, rhs));
+  Stream s = m.Build();
+  ASSERT_EQ(2U, s.size());
+  EXPECT_EQ(kX64Lea32, s[1]->arch_opcode());
+  EXPECT_EQ(kMode_MRI, s[1]->addressing_mode());
+  ASSERT_EQ(2U, s[1]->InputCount());
+  EXPECT_EQ(s.ToVreg(rhs), s.ToVreg(s[1]->InputAt(0)));
+  EXPECT_EQ(42, s.ToInt32(s[1]->InputAt(1)));
+}
+
 TEST_F(TurboshaftInstructionSelectorTest, Int32AddConstantAsAdd) {
   StreamBuilder m(this, MachineType::Int32(), MachineType::Int32());
   OpIndex const p0 = m.Parameter(0);
@@ -1472,6 +1487,131 @@ TEST_F(TurboshaftInstructionSelectorTest, LoadAdd64) {
   EXPECT_EQ(kX64Lea, s[1]->arch_opcode());
 }
 
+namespace {
+
+// For graphs without stores, every non-LEA instruction with a memory addressing
+// mode performs a memory read.
+size_t CountMemoryReads(const TurboshaftInstructionSelectorTest::Stream& s) {
+  size_t memory_reads = 0;
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (s[i]->arch_opcode() != kX64Lea && s[i]->arch_opcode() != kX64Lea32 &&
+        s[i]->addressing_mode() != kMode_None) {
+      ++memory_reads;
+    }
+  }
+  return memory_reads;
+}
+
+}  // namespace
+
+TEST_F(TurboshaftInstructionSelectorTest, LoadUsedByLeaAndBranchOnAdd) {
+  StreamBuilder m(this, MachineType::Int64(), MachineType::Pointer(),
+                  MachineType::Int64());
+  OpIndex const load = m.Load(MachineType::Int64(), m.Parameter(0));
+  OpIndex const scaled = m.Word64ShiftLeft(m.Parameter(1), m.Int32Constant(2));
+  OpIndex const sum = m.Word64Add(scaled, load);
+  Block* zero = m.NewBlock();
+  Block* nonzero = m.NewBlock();
+  m.Branch(m.Word64Equal(sum, m.Int64Constant(0)), zero, nonzero);
+  m.Bind(zero);
+  m.Return(m.Int64Constant(0));
+  m.Bind(nonzero);
+  m.Return(m.Word64Add(sum, m.Int64Constant(4096)));
+
+  // Selecting the final add as an LEA peers into {sum} and marks {load} as
+  // used in a register. The add setting branch flags must reuse that register
+  // instead of folding {load} into a second memory read.
+  EXPECT_EQ(1u, CountMemoryReads(m.Build()));
+}
+
+TEST_F(TurboshaftInstructionSelectorTest, LoadUsedAsSelectConditionAndValue) {
+  StreamBuilder m(this, MachineType::Int32(), MachineType::Pointer(),
+                  MachineType::Int32());
+  OpIndex load = m.Load(MachineType::Int32(), m.Parameter(0));
+  m.Return(m.Word32CMove(load, m.Parameter(1), load));
+
+  EXPECT_EQ(1u, CountMemoryReads(m.Build()));
+}
+
+TEST_F(TurboshaftInstructionSelectorTest,
+       LoadComparedForSelectConditionAndValue) {
+  StreamBuilder m(this, MachineType::Int32(), MachineType::Pointer(),
+                  MachineType::Int32());
+  OpIndex load = m.Load(MachineType::Int64(), m.Parameter(0));
+  OpIndex cond = m.Word64Equal(load, m.Int64Constant(0));
+  m.Return(m.Word32CMove(cond, m.Parameter(1), cond));
+
+  EXPECT_EQ(1u, CountMemoryReads(m.Build()));
+}
+
+TEST_F(TurboshaftInstructionSelectorTest, LoadUsedOnBothSidesOfComparison) {
+  StreamBuilder m(this, MachineType::Int32(), MachineType::Pointer());
+  OpIndex load = m.Load(MachineType::Uint64(), m.Parameter(0));
+  m.Return(m.Uint64LessThan(load, load));
+
+  EXPECT_EQ(1u, CountMemoryReads(m.Build()));
+}
+
+TEST_F(TurboshaftInstructionSelectorTest,
+       SingleUseLoadMemoryOperandFoldingPreserved) {
+  // Single-use load in a compare-zero branch (without LEA peering into load)
+  // still folds into kX64Add.
+  {
+    StreamBuilder m(this, MachineType::Int64(), MachineType::Pointer(),
+                    MachineType::Int64());
+    Block* zero = m.NewBlock();
+    Block* nonzero = m.NewBlock();
+    OpIndex load = m.Load(MachineType::Int64(), m.Parameter(0));
+    OpIndex sum = m.Word64Add(
+        m.Word64ShiftLeft(m.Parameter(1), m.Int32Constant(2)), load);
+    m.Branch(m.Word64Equal(sum, m.Int64Constant(0)), zero, nonzero);
+    m.Bind(zero);
+    m.Return(m.Int64Constant(0));
+    m.Bind(nonzero);
+    m.Return(sum);
+
+    Stream s = m.Build();
+    EXPECT_EQ(1u, CountMemoryReads(s));
+    size_t memory_adds = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+      if (s[i]->arch_opcode() == kX64Add &&
+          s[i]->addressing_mode() != kMode_None) {
+        ++memory_adds;
+        EXPECT_EQ(kFlags_branch, s[i]->flags_mode());
+      }
+    }
+    EXPECT_EQ(1u, memory_adds);
+  }
+
+  // Single-use Word32Equal(load, 0) feeding only Select's condition still folds
+  // load into kX64Cmp32.
+  {
+    StreamBuilder m(this, MachineType::Int32(), MachineType::Pointer(),
+                    MachineType::Int32(), MachineType::Int32());
+    OpIndex load = m.Load(MachineType::Int32(), m.Parameter(0));
+    OpIndex cond = m.Word32Equal(load, m.Int32Constant(0));
+    m.Return(m.Word32CMove(cond, m.Parameter(1), m.Parameter(2)));
+    Stream s = m.Build();
+    ASSERT_EQ(1u, s.size());
+    EXPECT_EQ(kX64Cmp32, s[0]->arch_opcode());
+    EXPECT_NE(kMode_None, s[0]->addressing_mode());
+    EXPECT_EQ(kFlags_select, s[0]->flags_mode());
+  }
+
+  // Single-use 1-hop Word32BitwiseAnd(load8, 0xff) still folds load8 into
+  // kX64Cmp8.
+  {
+    StreamBuilder m(this, MachineType::Int32(), MachineType::Pointer());
+    OpIndex load = m.Load(MachineType::Uint8(), m.Parameter(0));
+    OpIndex masked = m.Word32BitwiseAnd(load, m.Int32Constant(0xff));
+    m.Return(m.Uint32LessThanOrEqual(masked, m.Int32Constant(42)));
+    Stream s = m.Build();
+    ASSERT_EQ(1u, s.size());
+    EXPECT_EQ(kX64Cmp8, s[0]->arch_opcode());
+    EXPECT_NE(kMode_None, s[0]->addressing_mode());
+  }
+}
+
 TEST_F(TurboshaftInstructionSelectorTest, LoadSub64) {
   StreamBuilder m(this, MachineType::Int64(), MachineType::Int64(),
                   MachineType::Int64());
@@ -1785,7 +1925,7 @@ TEST_P(TurboshaftInstructionSelectorBranchIfOverflowTest,
   m.Bind(loop_header);
   OpIndex phi = m.PendingLoopPhi(v1, phi_repr);
   OpIndex binop = m.Emit(ovf_binop.op, v1, v2);
-  m.Branch(m.Word32Equal(m.Projection(binop, 1), m.Word32Constant(0)), b1, b2);
+  m.Branch(m.Word32Equal(m.Projection(binop, 1), 0), b1, b2);
   m.Bind(b2);
   m.Goto(loop_header);
   m.Bind(b1);
@@ -2286,6 +2426,28 @@ TEST_P(TurboshaftInstructionSelectorAddSub128Test,
   AddressingMode mode =
       static_cast<AddressingMode>(MiscField::decode(s[1]->opcode()));
   EXPECT_EQ(kMode_MR1, mode);
+}
+
+TEST_P(TurboshaftInstructionSelectorAddSub128Test,
+       Word64AddSub128UsesSameLoadForBothHalves) {
+  const AddOrSub128 param = GetParam();
+  StreamBuilder m(this, MachineType::Uint64(), MachineType::Uint64(),
+                  MachineType::Uint64(), MachineType::Pointer());
+  V<Word64> low = m.Parameter<Word64>(0);
+  V<Word64> high = m.Parameter<Word64>(1);
+  V<Word64> load = m.Load(MachineType::Uint64(), m.Parameter(2));
+  V<Word64Pair> res = m.Word64AddSub128Binop(low, high, load, load, param.kind);
+  m.Return(m.Projection(res, 1));
+
+  Stream s = m.Build();
+  ASSERT_EQ(2U, s.size());
+  EXPECT_EQ(kX64Movq, s[0]->arch_opcode());
+  EXPECT_EQ(param.expected, s[1]->arch_opcode());
+  EXPECT_EQ(kMode_None, s[1]->addressing_mode());
+  AddressingMode high_mode =
+      static_cast<AddressingMode>(MiscField::decode(s[1]->opcode()));
+  EXPECT_EQ(kMode_None, high_mode);
+  EXPECT_EQ(s.ToVreg(s[1]->InputAt(1)), s.ToVreg(s[1]->InputAt(3)));
 }
 
 INSTANTIATE_TEST_SUITE_P(TurboshaftInstructionSelectorTest,
@@ -2912,10 +3074,10 @@ INSTANTIATE_TEST_SUITE_P(TurboshaftInstructionSelectorTest,
 TEST_F(TurboshaftInstructionSelectorTest,
        F64x2PromoteLowF32x4WithS128Load64Zero) {
   StreamBuilder m(this, MachineType::Simd128(), MachineType::Int64());
-  V<Simd128> const load = m.Simd128LoadTransform(
-      m.Parameter(0), m.Int64Constant(2),
-      Simd128LoadTransformOp::LoadKind::RawAligned().Trapping(),
-      Simd128LoadTransformOp::TransformKind::k64Zero, 0);
+  V<Simd128> const load =
+      m.Simd128LoadTransform(m.Parameter(0), m.Int64Constant(2),
+                             Simd128LoadTransformOp::LoadKind::Trapping(),
+                             Simd128LoadTransformOp::TransformKind::k64Zero, 0);
   V<Simd128> const promote = m.F64x2PromoteLowF32x4(load);
   m.Return(promote);
   Stream s = m.Build();
@@ -3794,9 +3956,10 @@ TEST_F(TurboshaftInstructionSelectorTest, AtomicStoreWithWriteBarrier) {
   StreamBuilder m(this, MachineType::Int32(), MachineType::Pointer(),
                   MachineType::Pointer(), MachineType::AnyTagged());
   m.Store(m.Parameter(0), m.Parameter(1), m.Parameter(2),
-          StoreOp::Kind::Aligned(BaseTaggedness::kTaggedBase).Atomic(),
+          StoreOp::Kind::Aligned(BaseTaggedness::kTaggedBase)
+              .Atomic(AtomicMemoryOrder::kSeqCst),
           MemoryRepresentation::TaggedPointer(),
-          WriteBarrierKind::kFullWriteBarrier, AtomicMemoryOrder::kSeqCst);
+          WriteBarrierKind::kFullWriteBarrier);
   m.Return(m.Int32Constant(0));
   Stream s = m.Build(kAllExceptNopInstructions);
   ASSERT_EQ(2U, s.size());

@@ -96,7 +96,6 @@ DEF_CAST_TRAITS(DataHandler)
 DEF_CAST_TRAITS(DeoptimizationData)
 DEF_CAST_TRAITS(DescriptorArray)
 DEF_CAST_TRAITS(DictionaryTemplateInfo)
-DEF_CAST_TRAITS(EmbedderDataArray)
 DEF_CAST_TRAITS(EphemeronHashTable)
 DEF_CAST_TRAITS(FeedbackCell)
 DEF_CAST_TRAITS(FeedbackMetadata)
@@ -145,6 +144,8 @@ DEF_CAST_TRAITS(JSIteratorFlatMapHelper)
 DEF_CAST_TRAITS(JSIteratorConcatHelper)
 DEF_CAST_TRAITS(JSIteratorZipHelper)
 DEF_CAST_TRAITS(JSIteratorZipKeyedHelper)
+DEF_CAST_TRAITS(JSIteratorChunksHelper)
+DEF_CAST_TRAITS(JSIteratorWindowsHelper)
 DEF_CAST_TRAITS(JSMap)
 DEF_CAST_TRAITS(JSMapIterator)
 DEF_CAST_TRAITS(JSMessageObject)
@@ -175,7 +176,6 @@ DEF_CAST_TRAITS(JSWeakMap)
 DEF_CAST_TRAITS(JSWeakSet)
 DEF_CAST_TRAITS(JSWrappedFunction)
 DEF_CAST_TRAITS(LoadHandler)
-DEF_CAST_TRAITS(MegaDomHandler)
 DEF_CAST_TRAITS(Module)
 DEF_CAST_TRAITS(Microtask)
 DEF_CAST_TRAITS(NameDictionary)
@@ -448,7 +448,8 @@ constexpr bool FastInReadOnlySpaceOrSmallSmi(Tagged<MaybeObject> obj) {
 bool OutsideSandboxOrInReadonlySpace(Tagged<HeapObject> obj) {
 #ifdef V8_ENABLE_SANDBOX
   return OutsideSandbox(obj.address()) ||
-         MemoryChunk::FromHeapObject(obj)->SandboxSafeInReadOnlySpace();
+         (MemoryChunk::FromHeapObject(obj)->SandboxSafeInReadOnlySpace() &&
+          IsCode(obj));
 #else
   return true;
 #endif
@@ -902,12 +903,14 @@ WriteBarrierModeScope HeapObject::GetWriteBarrierMode(
 // static
 AllocationAlignment HeapObject::RequiredAlignment(AllocationSpace space,
                                                   Tagged<Map> map) {
-  return RequiredAlignment(InSharedSpace{IsAnyWritableSharedSpace(space)}, map);
+  return RequiredAlignment(InSharedSpace{IsAnyWritableSharedSpace(space)},
+                           InTrustedSpace{IsAnyTrustedSpace(space)}, map);
 }
 
 // static
-AllocationAlignment HeapObject::RequiredAlignment(InSharedSpace in_shared_space,
-                                                  Tagged<Map> map) {
+AllocationAlignment HeapObject::RequiredAlignment(
+    InSharedSpace in_shared_space, InTrustedSpace in_trusted_space,
+    Tagged<Map> map) {
   // TODO(v8:4153): We should think about requiring double alignment
   // in general for ByteArray, since they are used as backing store for typed
   // arrays now.
@@ -935,6 +938,11 @@ AllocationAlignment HeapObject::RequiredAlignment(InSharedSpace in_shared_space,
         instance_type == WASM_CUSTOM_MAP_TYPE) {
       // The map of a shared wasm object needs to be in the shared space.
       DCHECK(HeapLayout::InWritableSharedSpace(map));
+      return kDoubleAligned;
+    }
+  }
+  if (in_trusted_space) [[unlikely]] {
+    if (map->instance_type() == WASM_TRUSTED_INSTANCE_DATA_TYPE) {
       return kDoubleAligned;
     }
   }

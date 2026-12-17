@@ -76,6 +76,8 @@ struct HardwareWatchpointSupport {
   }* shared = nullptr;
 } g_support;
 
+thread_local bool is_main_thread = false;
+
 // Print trace output if `--trace-in-sandbox-manipulation-via-watchpoints` was
 // specified.
 // Note that the processes cannot really be debugged via gdb because they use
@@ -713,6 +715,17 @@ HowToContinueAfterWatchpoint WaitForD8ToStopThenReact() {
   }
 }
 
+bool IsWatchedObject(i::Tagged<i::HeapObject> object) {
+  // Only the main thread can register watched objects, and fast JSArray backing
+  // stores are isolate-local. Skip reading the unsynchronized `kept_alive`
+  // vector on non-main threads (e.g. Worker or `--isolate` threads).
+  if (!is_main_thread) return false;
+  for (const v8::Global<v8::Value>& handle : g_support.kept_alive) {
+    if (*Utils::OpenPersistent(handle) == object) return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 void SetupForHardwareWatchpoints(bool enable_tracing) {
@@ -760,6 +773,11 @@ void SetupForHardwareWatchpoints(bool enable_tracing) {
       YIELD_PROCESSOR;
     }
     TRACE("[d8] debugger is attached; continuing d8 execution.\n");
+    is_main_thread = true;
+    // Register once before any worker or `--isolate` threads exist so
+    // `SandboxTesting::is_watched_object_callback_` is never mutated
+    // concurrently.
+    i::SandboxTesting::SetIsWatchedObjectCallback(&IsWatchedObject);
     // Continue standard d8 execution.
     return;
   }
@@ -817,8 +835,11 @@ void SetupForHardwareWatchpoints(bool enable_tracing) {
   UNREACHABLE();
 }
 
-// Called from d8 on exit to reset all watchpoints.
+// Called from d8 to reset all watchpoints (e.g. after script execution or on
+// exit).
 void ResetAllHardwareWatchpoints() {
+  if (!is_main_thread) return;
+
   WatchpointInfo* watchpoints = g_support.shared->watchpoints;
   bool has_hardware_watchpoint = false;
   for (int i = 0; i < kNumWatchpoints; ++i) {
@@ -874,6 +895,12 @@ bool ValidateWatchedObject(v8::Isolate* isolate, v8::Local<v8::Value> value,
 void SetHardwareWatchpointCallback(
     const v8::FunctionCallbackInfo<v8::Value>& info) {
   Isolate* isolate = info.GetIsolate();
+  if (!is_main_thread) {
+    ThrowTypeError(isolate,
+                   "Hardware watchpoints are only supported on the main "
+                   "thread");
+    return;
+  }
   Local<v8::Context> context = isolate->GetCurrentContext();
 
   if (info.Length() < 2) {

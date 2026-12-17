@@ -133,20 +133,14 @@ void WasmLoadEliminationAnalyzer::ProcessBlock(const Block& block,
         break;
       case Opcode::kAtomicRMW:
       case Opcode::kAtomicWord32Pair:
+      case Opcode::kMemoryBarrier:
         // Despite this being unrelated to struct operations, we have to
-        // invalidate the state because linear-memory atomic operations could be
-        // used to sync among threads.
+        // invalidate the state because linear-memory atomic operations and
+        // memory barriers could be used to sync among threads.
         if (v8_flags.wasm_shared) {
           memory_.InvalidateMutableSharedBase();
         }
         break;
-      case Opcode::kCatchBlockBegin:
-        // Throwing an exception can have arbitrary side effects (e.g., via
-        // debugger pause-on-exception), even when the throwing operation itself
-        // does not have `can_write` effects on its non-throwing path.
-        memory_.InvalidateMaybeAliasing();
-        break;
-
       case Opcode::kGlobalSet:
         InvalidateIfAlias(op.Cast<GlobalSetOp>().value());
         break;
@@ -155,10 +149,13 @@ void WasmLoadEliminationAnalyzer::ProcessBlock(const Block& block,
       case Opcode::kMemoryFill:
         // These should never operate on GC objects.
       case Opcode::kAssumeMap:
+      case Opcode::kCatchBlockBegin:
+        // Throwing ops handle their own side effects, and Debug::OnException
+        // skips pausing on optimized Wasm frames (and lazy-deoptimizes
+        // optimized JS frames).
       case Opcode::kRetain:
       case Opcode::kDidntThrow:
       case Opcode::kCheckException:
-      case Opcode::kMemoryBarrier:
       case Opcode::kJSStackCheck:
       case Opcode::kWasmStackCheck:
       case Opcode::kSimd128LaneMemory:
@@ -166,6 +163,7 @@ void WasmLoadEliminationAnalyzer::ProcessBlock(const Block& block,
       case Opcode::kParameter:
       case Opcode::kSetStackPointer:
       case Opcode::kWasmFXArgBuffer:
+      case Opcode::kWasmRefFunc:
         // We explicitly break for those operations that have can_write effects
         // but don't actually write, or cannot interfere with load elimination.
         break;
@@ -186,6 +184,8 @@ void WasmLoadEliminationAnalyzer::ProcessBlock(const Block& block,
       case Opcode::kWasmTypeCheck:
       case Opcode::kWasmTypeAnnotation:
       case Opcode::kWasmTypeCast:
+      case Opcode::kWasmRefI31:
+      case Opcode::kWasmI31Get:
         // We explicitly break for these opcodes so that we don't call
         // InvalidateAllNonAliasingInputs on their inputs, since they don't
         // really create aliases. (and also, they don't write so it's
@@ -362,7 +362,7 @@ void WasmLoadEliminationAnalyzer::ProcessArrayAtomicRMW(
 
 void WasmLoadEliminationAnalyzer::ProcessLoad(OpIndex op_idx,
                                               const LoadOp& op) {
-  if (op.kind.is_atomic && v8_flags.wasm_shared) {
+  if (op.kind.is_atomic() && v8_flags.wasm_shared) {
     // Despite this being unrelated to struct operations, we have to invalidate
     // the state because linear-memory atomic operations could be used to sync
     // among threads.
@@ -372,7 +372,7 @@ void WasmLoadEliminationAnalyzer::ProcessLoad(OpIndex op_idx,
 
 void WasmLoadEliminationAnalyzer::ProcessStore(OpIndex op_idx,
                                                const StoreOp& op) {
-  if (op.kind.is_atomic && v8_flags.wasm_shared) {
+  if (op.kind.is_atomic() && v8_flags.wasm_shared) {
     // Despite this being unrelated to struct operations, we have to invalidate
     // the state because linear-memory atomic operations could be used to sync
     // among threads.

@@ -7,6 +7,9 @@
   # These are negative test cases that make sure that certain scenarios are
   # reported as failures.
   'fail/*': [FAIL],
+
+  # Tests for d8 CLI flags where compiler variants do not apply.
+  'd8-disallow-shell': [PASS, NO_VARIANTS],
 }],
 
 ['variant == code_serializer', {
@@ -39,6 +42,7 @@
   # with single generation.
   'wasm/pause': [SKIP],
   'wasm/turbofan-inlining-shared': [SKIP],
+  'wasm/turboshaft-inlining-shared': [SKIP],
 }], # single_generation
 
 ['official_build', {
@@ -56,6 +60,7 @@
   'wasm-in-js-inlining-turboshaft-stacktrace-api': [SKIP],
   'wasm-gc-inlining-turboshaft': [SKIP],
   'wasm-in-js-inlining-turboshaft-opt': [SKIP],
+  'wasm/turboshaft-inlining-shared': [SKIP],
   'js-wasm-wrapper-inlining-eager-deopt': [SKIP],
   'js-wasm-wrapper-inlining-type-combos': [SKIP],
 }],

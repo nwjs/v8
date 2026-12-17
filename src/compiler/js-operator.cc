@@ -806,12 +806,16 @@ ForInParameters const& ForInParametersOf(const Operator* op) {
 JSWasmCallParameters::JSWasmCallParameters(
     wasm::NativeModule* native_module, int function_index,
     SharedFunctionInfoRef shared_fct_info, FeedbackSource const& feedback,
+    bool has_break_on_entry,
     IndirectHandle<WasmInternalFunction> internal_function)
     : native_module_(native_module),
       function_index_(function_index),
       shared_fct_info_(shared_fct_info),
       feedback_(feedback),
-      internal_function_(internal_function) {}
+      has_break_on_entry_(has_break_on_entry),
+      internal_function_(internal_function) {
+  DCHECK(!internal_function_.is_null());
+}
 
 JSWasmCallParameters const& JSWasmCallParametersOf(const Operator* op) {
   DCHECK_EQ(IrOpcode::kJSWasmCall, op->opcode());
@@ -820,13 +824,16 @@ JSWasmCallParameters const& JSWasmCallParametersOf(const Operator* op) {
 
 std::ostream& operator<<(std::ostream& os, JSWasmCallParameters const& p) {
   return os << p.native_module() << ", " << p.function_index() << ", "
-            << Brief(*p.shared_fct_info().object()) << ", " << p.feedback();
+            << Brief(*p.shared_fct_info().object()) << ", " << p.feedback()
+            << ", " << p.has_break_on_entry();
 }
 
 size_t hash_value(JSWasmCallParameters const& p) {
   return base::hash_combine(p.native_module(), p.function_index(),
                             p.shared_fct_info().object().location(),
-                            FeedbackSource::Hash()(p.feedback()));
+                            FeedbackSource::Hash()(p.feedback()),
+                            p.has_break_on_entry(),
+                            p.internal_function().location());
 }
 
 bool operator==(JSWasmCallParameters const& lhs,
@@ -835,7 +842,10 @@ bool operator==(JSWasmCallParameters const& lhs,
          lhs.function_index() == rhs.function_index() &&
          lhs.shared_fct_info().object().location() ==
              rhs.shared_fct_info().object().location() &&
-         lhs.feedback() == rhs.feedback();
+         lhs.feedback() == rhs.feedback() &&
+         lhs.has_break_on_entry() == rhs.has_break_on_entry() &&
+         lhs.internal_function().location() ==
+             rhs.internal_function().location();
 }
 
 int JSWasmCallParameters::arity_without_implicit_args() const {
@@ -1011,9 +1021,9 @@ const Operator* JSOperatorBuilder::DefineKeyedOwnPropertyInLiteral(
   FeedbackParameter parameters(feedback);
   return zone()->New<Operator1<FeedbackParameter>>(  // --
       IrOpcode::kJSDefineKeyedOwnPropertyInLiteral,
-      Operator::kNoThrow,                   // opcode
+      Operator::kNoProperties,              // opcode
       "JSDefineKeyedOwnPropertyInLiteral",  // name
-      kArity, 1, 1, 0, 1, 1,                // counts
+      kArity, 1, 1, 0, 1, 2,                // counts
       parameters);                          // parameter
 }
 
@@ -1111,9 +1121,12 @@ const Operator* JSOperatorBuilder::CallRuntime(
 #if V8_ENABLE_WEBASSEMBLY
 const Operator* JSOperatorBuilder::CallWasm(
     wasm::NativeModule* native_module, int wasm_function_index,
-    SharedFunctionInfoRef shared_fct_info, FeedbackSource const& feedback) {
+    SharedFunctionInfoRef shared_fct_info, FeedbackSource const& feedback,
+    bool has_break_on_entry,
+    IndirectHandle<WasmInternalFunction> internal_function) {
   JSWasmCallParameters parameters(native_module, wasm_function_index,
-                                  shared_fct_info, feedback);
+                                  shared_fct_info, feedback, has_break_on_entry,
+                                  internal_function);
   return zone()->New<Operator1<JSWasmCallParameters>>(
       IrOpcode::kJSWasmCall, Operator::kNoProperties,  // opcode
       "JSWasmCall",                                    // name

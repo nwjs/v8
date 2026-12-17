@@ -108,7 +108,7 @@ class V8_EXPORT CompilationDependencies : public ZoneObject {
   bool DependOnPromiseHookProtector();
   bool DependOnPromiseSpeciesProtector();
   bool DependOnPromiseThenProtector();
-  bool DependOnMegaDOMProtector();
+  bool DependOnRegExpSpeciesProtector();
   bool DependOnNoProfilingProtector();
   bool DependOnNoUndetectableObjectsProtector();
   bool DependOnStringWrapperToPrimitiveProtector();

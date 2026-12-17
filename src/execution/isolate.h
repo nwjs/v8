@@ -110,10 +110,6 @@ void DefaultWasmAsyncResolvePromiseCallback(
     v8::Local<v8::Promise::Resolver> resolver,
     v8::Local<v8::Value> compilation_result, WasmAsyncSuccess success);
 
-namespace heap {
-class HeapTester;
-}  // namespace heap
-
 namespace maglev {
 class MaglevConcurrentDispatcher;
 }  // namespace maglev
@@ -162,7 +158,6 @@ class SetupIsolateDelegate;
 class Simulator;
 class SnapshotData;
 class StackFrame;
-class StringForwardingTable;
 class StringTable;
 class StubCache;
 class ThreadManager;
@@ -205,6 +200,7 @@ namespace wasm {
 #if V8_ENABLE_DRUMBRAKE
 class WasmExecutionTimer;
 #endif  // V8_ENABLE_DRUMBRAKE
+class LiftoffCompilationContext;
 class WasmCodeLookupCache;
 class WasmOrphanedGlobalHandle;
 }
@@ -505,9 +501,7 @@ using DebugObjectCache = std::vector<Handle<HeapObject>>;
     nullptr)                                                                \
   V(AllowWasmCodeGenerationCallback, allow_wasm_code_gen_callback, nullptr) \
   V(WasmModuleCallback, wasm_module_callback, nullptr)                      \
-  V(ExtensionCallback, deprecated_wasm_module_callback, nullptr)            \
   V(WasmInstanceCallback, wasm_instance_callback, nullptr)                  \
-  V(ExtensionCallback, deprecated_wasm_instance_callback, nullptr)          \
   V(SharedArrayBufferConstructorEnabledCallback,                            \
     sharedarraybuffer_constructor_enabled_callback, nullptr)                \
   V(WasmStreamingCallback, wasm_streaming_callback, nullptr)                \
@@ -549,6 +543,7 @@ using DebugObjectCache = std::vector<Handle<HeapObject>>;
   V(bool, compilation_assert, true)                                         \
   V(bool, no_exception_assert, true)                                        \
   V(bool, js_object_modification_assert, true)                              \
+  V(bool, allow_side_effects_in_interrupt_handler, true)                    \
   V(uint32_t, wasm_switch_to_the_central_stack_counter, 0)
 
 #define THREAD_LOCAL_TOP_ACCESSOR(type, name)                         \
@@ -782,11 +777,6 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
     return OwnsStringTables() ? string_table_.get()
                               : shared_space_isolate()->string_table_.get();
   }
-  StringForwardingTable* string_forwarding_table() const {
-    return OwnsStringTables()
-               ? string_forwarding_table_.get()
-               : shared_space_isolate()->string_forwarding_table_.get();
-  }
 
   // Access to top context (where the current function object was created).
   Tagged<Context> context() const { return thread_local_top()->context_; }
@@ -905,6 +895,7 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
   //   objects which are partially deserialized.
   // - The snapshot generator being invoked on GC can trigger DCHECKs where the
   //   graph is not yet consistent.
+  // - ObjectStatsCollector cannot walk partially deserialized objects.
   //
   // TODO(leszeks): Make the verifier a bit more deserialization compatible.
   void RegisterDeserializerStarted() { ++num_active_deserializers_; }
@@ -962,9 +953,12 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
       v8::Isolate::AbortOnUncaughtExceptionCallback callback);
 
   enum PrintStackMode { kPrintStackConcise, kPrintStackVerbose };
-  void PrintCurrentStackTrace(std::ostream& out,
-                              PrintCurrentStackTraceFilterCallback
-                                  should_include_frame_callback = nullptr);
+  void PrintCurrentStackTrace(
+      std::ostream& out,
+      PrintCurrentStackTraceFilterCallback should_include_frame_callback =
+          nullptr,
+      PrintCurrentStackTraceWithOriginFilterCallback origin_filter_callback =
+          nullptr);
   void PrintStack(StringStream* accumulator,
                   PrintStackMode mode = kPrintStackVerbose,
                   AllowAllocation allow_allocation = AllowAllocation{true});
@@ -1383,7 +1377,6 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
   StubCache* load_stub_cache() const { return load_stub_cache_; }
   StubCache* store_stub_cache() const { return store_stub_cache_; }
   StubCache* define_own_stub_cache() const { return define_own_stub_cache_; }
-  StubCache* has_stub_cache() const { return has_stub_cache_; }
   Deoptimizer* GetAndClearCurrentDeoptimizer() {
     Deoptimizer* result = current_deoptimizer_;
     CHECK_NOT_NULL(result);
@@ -1443,6 +1436,8 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
   }
   wasm::WasmOrphanedGlobalHandle* NewWasmOrphanedGlobalHandle();
   wasm::StackPool& stack_pool() { return stack_pool_; }
+  wasm::LiftoffCompilationContext* wasm_liftoff_context();
+  void ReleaseWasmLiftoffContext();
 #endif  // V8_ENABLE_WEBASSEMBLY
 
   GlobalHandles* global_handles() const { return global_handles_; }
@@ -1742,8 +1737,6 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
   }
   void UpdateTypedArraySpeciesLookupChainProtectorOnSetPrototype(
       DirectHandle<JSObject> object);
-  void UpdateNumberStringNotRegexpLikeProtectorOnSetPrototype(
-      DirectHandle<JSObject> object);
   void UpdateNoElementsProtectorOnNormalizeElements(
       DirectHandle<JSObject> object) {
     UpdateNoElementsProtectorOnSetElement(object);
@@ -1916,8 +1909,12 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
 #endif  // V8_ENABLE_JAVASCRIPT_PROMISE_HOOKS
 
   bool HasContextPromiseHooks() const {
+#ifdef V8_ENABLE_JAVASCRIPT_PROMISE_HOOKS
     return PromiseHookFields::HasContextPromiseHook::decode(
         promise_hook_flags_);
+#else
+    return false;
+#endif  // V8_ENABLE_JAVASCRIPT_PROMISE_HOOKS
   }
 
   Address promise_hook_flags_address() {
@@ -1926,10 +1923,6 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
 
   static constexpr int promise_hook_flags_offset() {
     return offsetof(Isolate, promise_hook_flags_);
-  }
-
-  Address promise_hook_address() {
-    return reinterpret_cast<Address>(&promise_hook_);
   }
 
   Address async_event_delegate_address() {
@@ -1949,11 +1942,18 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
   void RunReleaseCppHeapCallback(std::unique_ptr<v8::CppHeap> cpp_heap);
   std::shared_ptr<bool> cpp_heap_isolate_alive_token() const;
 
+#ifdef V8_ENABLE_PROMISE_HOOKS
   void SetPromiseHook(PromiseHook hook);
   void RunPromiseHook(PromiseHookType type, DirectHandle<JSPromise> promise,
                       DirectHandle<Object> parent);
   void RunAllPromiseHooks(PromiseHookType type, DirectHandle<JSPromise> promise,
                           DirectHandle<Object> parent);
+#else
+  void RunPromiseHook(PromiseHookType type, DirectHandle<JSPromise> promise,
+                      DirectHandle<Object> parent) {}
+  void RunAllPromiseHooks(PromiseHookType type, DirectHandle<JSPromise> promise,
+                          DirectHandle<Object> parent) {}
+#endif  // V8_ENABLE_PROMISE_HOOKS
   void UpdatePromiseHookProtector();
   void PromiseHookStateUpdated();
 
@@ -2412,7 +2412,11 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
   }
 #endif  // V8_ENABLE_DRUMBRAKE
 
-  bool owns_shareable_data() { return owns_shareable_data_; }
+  bool owns_shareable_data() const {
+    DCHECK_EQ(owns_shareable_data_, !isolate_data_.uses_shared_heap_flag_ ||
+                                        is_shared_space_isolate());
+    return owns_shareable_data_;
+  }
 
   bool log_object_relocation() const { return log_object_relocation_; }
 
@@ -2428,6 +2432,7 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
 
 #if V8_ENABLE_WEBASSEMBLY
   bool IsOnCentralStack();
+  bool IsOnCentralStack(Address addr);
   std::vector<std::unique_ptr<wasm::StackMemory>>& wasm_stacks() {
     return wasm_stacks_;
   }
@@ -2448,6 +2453,7 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
   void RetireWasmStack(wasm::StackMemory* stack);
 #else
   bool IsOnCentralStack() { return true; }
+  bool IsOnCentralStack(Address addr) { return true; }
 #endif
 
   // Access to the global "locals block list cache". Caches outer-stack
@@ -2497,8 +2503,8 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
   // kNotAssigned in ScopeInfo, making the kNotAssigned flag unreliable for
   // constant-folding optimizations in this isolate.
   bool is_context_slot_not_assigned_unreliable() const {
-    return context_slot_not_assigned_is_unreliable_.load(
-        std::memory_order_relaxed);
+    DCHECK_EQ(base::ThreadId::Current(), thread_id());
+    return is_context_slot_not_assigned_unreliable_;
   }
 
   void MarkContextSlotNotAssignedIsUnreliable();
@@ -2624,8 +2630,12 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
   void NotifyExceptionPropagationCallback();
 
   bool HasIsolatePromiseHooks() const {
+#ifdef V8_ENABLE_PROMISE_HOOKS
     return PromiseHookFields::HasIsolatePromiseHook::decode(
         promise_hook_flags_);
+#else
+    return false;
+#endif  // V8_ENABLE_PROMISE_HOOKS
   }
 
   bool HasAsyncEventDelegate() const {
@@ -2634,12 +2644,6 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
   }
 
   void AddCrashKeysForIsolateAndHeapPointers();
-
-#if V8_ENABLE_WEBASSEMBLY
-  bool IsOnCentralStack(Address addr);
-#else
-  bool IsOnCentralStack(Address addr) { return true; }
-#endif
 
   // This class contains a collection of data accessible from both C++ runtime
   // and compiled code (including assembly stubs, builtins, interpreter bytecode
@@ -2657,9 +2661,8 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
   Heap heap_;
   ReadOnlyHeap* read_only_heap_ = nullptr;
 
-  // These are guaranteed empty when !OwnsStringTables().
+  // Guaranteed empty when !OwnsStringTables().
   std::unique_ptr<StringTable> string_table_;
-  std::unique_ptr<StringForwardingTable> string_forwarding_table_;
 
   const int id_;
   std::atomic<EntryStackItem*> entry_stack_ = nullptr;
@@ -2681,7 +2684,6 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
   StubCache* load_stub_cache_ = nullptr;
   StubCache* store_stub_cache_ = nullptr;
   StubCache* define_own_stub_cache_ = nullptr;
-  StubCache* has_stub_cache_ = nullptr;
   Deoptimizer* current_deoptimizer_ = nullptr;
   bool deoptimizer_lazy_throw_ = false;
   MaterializedObjectStore* materialized_object_store_ = nullptr;
@@ -2718,7 +2720,9 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
   base::RandomNumberGenerator* random_number_generator_ = nullptr;
   base::RandomNumberGenerator* fuzzer_rng_ = nullptr;
   v8::Isolate::ReleaseCppHeapCallback release_cpp_heap_callback_ = nullptr;
+#ifdef V8_ENABLE_PROMISE_HOOKS
   PromiseHook promise_hook_ = nullptr;
+#endif  // V8_ENABLE_PROMISE_HOOKS
   HostImportModuleDynamicallyCallback host_import_module_dynamically_callback_ =
       nullptr;
   HostImportModuleWithPhaseDynamicallyCallback
@@ -2728,7 +2732,7 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
 
   std::atomic<bool> battery_saver_mode_enabled_ = false;
   std::atomic<bool> memory_saver_mode_enabled_ = false;
-  std::atomic<bool> context_slot_not_assigned_is_unreliable_ = false;
+  bool is_context_slot_not_assigned_unreliable_ = false;
 
   // Helper function for RunHostImportModuleDynamicallyCallback.
   // Unpacks import attributes, if present, from the second argument to dynamic
@@ -3018,6 +3022,7 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
 #endif  // V8_ENABLE_DRUMBRAKE
   wasm::WasmOrphanedGlobalHandle* wasm_orphaned_handle_ = nullptr;
   wasm::StackPool stack_pool_;
+  std::unique_ptr<wasm::LiftoffCompilationContext> wasm_liftoff_context_;
 #endif  // V8_ENABLE_WEBASSEMBLY
 
   AllocateCrashKeyStringCallback allocate_crash_key_string_callback_;
@@ -3049,7 +3054,6 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
 
   friend class HandleScopeImplementer;
   friend class GlobalSafepoint;
-  friend class heap::HeapTester;
   friend class IsolateForPointerCompression;
   friend class IsolateForSandbox;
   friend class IsolateGroup;

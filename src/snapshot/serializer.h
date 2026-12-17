@@ -194,6 +194,13 @@ class Serializer : public SerializerDeserializer {
     return reference_map()->LookupReference(o) != nullptr;
   }
 
+  // Whether |obj| is a root that the deserializer has at this point of the
+  // snapshot.
+  virtual bool IsRootAndHasBeenSerialized(Tagged<HeapObject> obj) const {
+    RootIndex root_index;
+    return root_index_map()->Lookup(obj, &root_index);
+  }
+
   Isolate* isolate() const { return isolate_; }
 
   int TotalAllocationSize() const;
@@ -293,6 +300,17 @@ class Serializer : public SerializerDeserializer {
   // Returns true if |obj| was serialized as a reference to an export of the
   // trusted section.
   bool SerializeTrustedExport(Tagged<HeapObject> obj);
+
+  // Returns true if the JS dispatch entry was serialized as a reference into
+  // the trusted section.
+  bool SerializeTrustedJSDispatchEntry(JSDispatchHandle handle);
+
+  // Returns whether a reference to |obj| through an object cache was put into
+  // |sink|.
+  virtual bool SerializeUsingObjectCache(SnapshotByteSink* sink,
+                                         Handle<HeapObject> obj) {
+    return false;
+  }
 
   bool SerializeReadOnlyObjectReference(Tagged<HeapObject> obj,
                                         SnapshotByteSink* sink);
@@ -506,6 +524,7 @@ class Serializer::ObjectSerializer : public ObjectVisitor {
   void SerializeJSTypedArray();
   void SerializeJSArrayBuffer();
   void SerializeNativeContext();
+  void SerializeScript();
   void SerializeExternalString();
   void SerializeExternalStringAsSequentialString();
   void SerializeSlicedStringAsSequentialString();

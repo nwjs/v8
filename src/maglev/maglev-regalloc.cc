@@ -529,31 +529,6 @@ void StraightForwardRegisterAllocator::AllocateRegisters() {
                                         << phi->result().operand() << std::endl;
               }
             }
-          } else if (phi->owner().is_parameter() &&
-                     phi->owner().is_receiver() && !block->is_inline()) {
-            // The receiver is a special case for a fairly silly reason:
-            // OptimizedJSFrame::Summarize requires the receiver (and the
-            // function) to be in a stack slot, since its value must be
-            // available even though we're not deoptimizing (and thus register
-            // states are not available).
-            //
-            // Note that this is skipped for inlined functions / nested graph
-            // generation, since this a) wouldn't work (there's no receiver
-            // stack slot); and b) isn't necessary (Summarize only looks at
-            // noninlined functions).
-            phi->regalloc_info()->Spill(compiler::AllocatedOperand(
-                compiler::AllocatedOperand::STACK_SLOT,
-                MachineRepresentation::kTagged,
-                (StandardFrameConstants::kExpressionsOffset -
-                 UnoptimizedFrameConstants::kRegisterFileFromFp) /
-                        kSystemPointerSize +
-                    interpreter::Register::receiver().index()));
-            phi->result().SetAllocated(phi->regalloc_info()->spill_slot());
-#ifdef V8_COMPRESS_POINTERS
-            phi->SetTaggedResultNeedsDecompress();
-#endif
-            // Break once both accumulator and receiver have been processed.
-            break;
           }
         }
       }
@@ -1872,7 +1847,7 @@ void StraightForwardRegisterAllocator::EnsureFreeRegisterAtEnd(
     return;
   }
   // Only search in the used-blocked list, since we don't want to assign the
-  // result register to a temporary (free + blocked).
+  // result register to a temporary or clobbered input (free + blocked).
   for (RegisterT reg : (registers.blocked() - registers.free())) {
     if (IsCurrentNodeLastUseOf(registers.GetValue(reg))) {
       DropRegisterValueAtEnd(reg);
@@ -1880,10 +1855,12 @@ void StraightForwardRegisterAllocator::EnsureFreeRegisterAtEnd(
     }
   }
 
-  // Pick any input-blocked register based on regular heuristics.
-  RegisterT reg = hint.IsInvalid()
-                      ? PickRegisterToFree<RegisterT>(registers.empty())
-                      : GetRegisterHint<RegisterT>(hint);
+  // Pick any used register based on regular heuristics, avoiding free + blocked
+  // registers (temporaries and clobbered inputs).
+  RegisterT reg = registers.used().has(hint_reg)
+                      ? hint_reg
+                      : PickRegisterToFree<RegisterT>(registers.empty());
+  DCHECK(registers.used().has(reg));
   DropRegisterValueAtEnd(reg);
 }
 
@@ -1891,11 +1868,25 @@ compiler::AllocatedOperand
 StraightForwardRegisterAllocator::AllocateRegisterAtEnd(ValueNode* node) {
   auto hint = node->regalloc_info()->hint();
   if (node->use_double_register()) {
+#ifdef DEBUG
+    DoubleRegList blocked_free =
+        double_registers_.free() & double_registers_.blocked();
+#endif
     EnsureFreeRegisterAtEnd<DoubleRegister>(hint);
-    return double_registers_.AllocateRegister(node, hint);
+    compiler::AllocatedOperand res =
+        double_registers_.AllocateRegister(node, hint);
+    DCHECK(!blocked_free.has(res.GetDoubleRegister()));
+    return res;
   } else {
+#ifdef DEBUG
+    RegList blocked_free =
+        general_registers_.free() & general_registers_.blocked();
+#endif
     EnsureFreeRegisterAtEnd<Register>(hint);
-    return general_registers_.AllocateRegister(node, hint);
+    compiler::AllocatedOperand res =
+        general_registers_.AllocateRegister(node, hint);
+    DCHECK(!blocked_free.has(res.GetRegister()));
+    return res;
   }
 }
 

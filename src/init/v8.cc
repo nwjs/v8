@@ -16,6 +16,7 @@
 #include "src/base/synchronization-point-support.h"
 #include "src/codegen/cpu-features.h"
 #include "src/codegen/interface-descriptors.h"
+#include "src/common/assert-scope.h"
 #include "src/common/code-memory-access.h"
 #include "src/debug/debug.h"
 #include "src/deoptimizer/deoptimizer.h"
@@ -24,6 +25,7 @@
 #include "src/execution/simulator.h"
 #include "src/flags/flags.h"
 #include "src/heap/cppgc-js/cpp-heap.h"
+#include "src/heap/local-heap-inl.h"
 #include "src/init/bootstrapper.h"
 #include "src/libsampler/sampler.h"
 #include "src/objects/elements.h"
@@ -183,6 +185,20 @@ base::AbortMode ChooseAbortMode() {
   }
   return base::AbortMode::kDefault;
 }
+void ParkLocalHeapDuringSyncPointWait(void (*callback)(void*), void* data) {
+  LocalHeap* local_heap = LocalHeap::TryGetCurrent();
+  if (local_heap && local_heap->IsRunning()) {
+    DCHECK(AllowSafepoints::IsAllowed());
+    local_heap->ExecuteWhileParked([callback, data]() { callback(data); });
+  } else {
+    callback(data);
+  }
+}
+#ifdef V8_ENABLE_TEST_ONLY_SYNC_POINTS
+void DeferSyncPointToNextSafepoint(std::string_view sync_point) {
+  LocalHeap::Current()->DeferSynchronizationPointToNextSafepoint(sync_point);
+}
+#endif  // V8_ENABLE_TEST_ONLY_SYNC_POINTS
 }  // namespace
 
 void V8::Initialize() {
@@ -190,6 +206,12 @@ void V8::Initialize() {
   CHECK(platform_);
 
   base::SynchronizationPointSupport::Initialize();
+  base::SynchronizationPointSupport::Get()->SetWaitWrapper(
+      ParkLocalHeapDuringSyncPointWait);
+#ifdef V8_ENABLE_TEST_ONLY_SYNC_POINTS
+  base::SynchronizationPointSupport::Get()->SetDeferToSafepointCallback(
+      DeferSyncPointToNextSafepoint);
+#endif  // V8_ENABLE_TEST_ONLY_SYNC_POINTS
 
   // Setting `g_abort_mode` needs to happen before `EnforceFlagImplications` so
   // it can apply to flag contradictions.

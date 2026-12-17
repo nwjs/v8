@@ -646,7 +646,7 @@ V8_OBJECT class V8_EXPORT_PRIVATE WasmTrustedInstanceData
   DECL_PROTECTED_POINTER_ACCESSORS(data_segments,
                                    TrustedPodArray<wasm::WireBytesRef>)
   DECL_ACCESSORS(element_segments, Tagged<FixedArray>)
-  DECL_PRIMITIVE_ACCESSORS(break_on_entry, uint8_t)
+  DECL_BOOLEAN_ACCESSORS(break_on_entry)
 
   // Clear uninitialized padding space. This ensures that the snapshot content
   // is deterministic. Depending on the V8 build mode there could be no padding.
@@ -710,14 +710,11 @@ V8_OBJECT class V8_EXPORT_PRIVATE WasmTrustedInstanceData
 
   DEFINE_FIELD_OFFSET_CONSTANTS(sizeof(ExposedTrustedObject), FIELD_LIST)
   static_assert(IsAligned(kHeaderSize, kTaggedSize));
-  // TODO(ishell, v8:8875): When pointer compression is enabled 8-byte size
-  // fields (external pointers, doubles and BigInt data) are only kTaggedSize
-  // aligned so checking for alignments of fields bigger than kTaggedSize
-  // doesn't make sense until v8:8875 is fixed.
-#define ASSERT_FIELD_ALIGNED(offset, size)                                 \
-  static_assert(size == 0 || IsAligned(offset, size) ||                    \
-                (COMPRESS_POINTERS_BOOL && (size == kSystemPointerSize) && \
-                 IsAligned(offset, kTaggedSize)));
+  // System-pointer-sized fields must remain aligned to kSystemPointerSize
+  // relative to the object start so kDoubleAligned allocation keeps them from
+  // straddling a cache-line boundary.
+#define ASSERT_FIELD_ALIGNED(offset, size) \
+  static_assert(size == 0 || IsAligned(offset, size));
   FIELD_LIST(ASSERT_FIELD_ALIGNED)
 #undef ASSERT_FIELD_ALIGNED
 #undef FIELD_LIST
@@ -1349,7 +1346,9 @@ inline constexpr int WasmFunctionData::kSize = sizeof(WasmFunctionData);
 // see the {SharedFunctionInfo::HasWasmExportedFunctionData} predicate.
 V8_OBJECT class WasmExportedFunctionData : public WasmFunctionData {
  public:
-  DECL_PROTECTED_POINTER_ACCESSORS(instance_data, WasmTrustedInstanceData)
+  inline Tagged<WasmTrustedInstanceData> instance_data() const;
+  inline void set_instance_data(Tagged<WasmTrustedInstanceData> value,
+                                WriteBarrierMode mode = UPDATE_WRITE_BARRIER);
   DECL_CODE_POINTER_ACCESSORS(c_wrapper_code)
 
   inline int function_index() const;
@@ -1789,8 +1788,6 @@ V8_OBJECT class WasmStruct : public WasmObject {
                                 WriteBarrierMode mode = UPDATE_WRITE_BARRIER);
 
   V8_EXPORT_PRIVATE wasm::WasmValue GetFieldValue(uint32_t field_index);
-  inline void SetTaggedFieldValue(int raw_offset, Tagged<Object> value,
-                                  WriteBarrierMode mode = UPDATE_WRITE_BARRIER);
 
   DECL_PRINTER(WasmStruct)
   DECL_VERIFIER(WasmStruct)

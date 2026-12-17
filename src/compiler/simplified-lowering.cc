@@ -960,23 +960,27 @@ class RepresentationSelector {
   }
 
   // This function is a generalization of ChangeToPureOp. It can be used to
-  // replace a node that is part of the effect and control chain by a pure node.
-  void ReplaceWithPureNode(Node* node, Node* pure_node) {
-    DCHECK(pure_node->op()->HasProperty(Operator::kPure));
+  // replace a node that is part of the effect and control chain by a value-only
+  // node (one without effect or control outputs).
+  void ReplaceWithValueNode(Node* node, Node* replacement) {
+    DCHECK_EQ(0, replacement->op()->EffectOutputCount());
+    DCHECK_EQ(0, replacement->op()->ControlOutputCount());
     if (node->op()->EffectInputCount() > 0) {
       DCHECK_LT(0, node->op()->ControlInputCount());
-      Node* control = NodeProperties::GetControlInput(node);
-      Node* effect = NodeProperties::GetEffectInput(node);
       if (TypeOf(node).IsNone()) {
-        ChangeToDeadValue(node, effect, control);
+        ChangeToDeadValue(node, NodeProperties::GetEffectInput(node),
+                          NodeProperties::GetControlInput(node));
         return;
       }
-      // Rewire the effect and control chains.
-      ReplaceEffectControlUses(node, effect, control);
     } else {
       DCHECK_EQ(0, node->op()->ControlInputCount());
     }
-    DeferReplacement(node, pure_node);
+    DeferReplacement(node, replacement);
+  }
+
+  void ReplaceWithPureNode(Node* node, Node* pure_node) {
+    DCHECK(pure_node->op()->HasProperty(Operator::kPure));
+    ReplaceWithValueNode(node, pure_node);
   }
 
   void ChangeToPureOp(Node* node, const Operator* new_op) {
@@ -1419,6 +1423,12 @@ class RepresentationSelector {
 
       DCHECK(type.Is(TypeCache::Get()->kSafeInteger));
       return MachineType(rep, MachineSemantic::kInt64);
+    }
+    if (rep == MachineRepresentation::kWord8 ||
+        rep == MachineRepresentation::kWord16) {
+      // Sub-word loads always sign- or zero-extend to 32 bits in registers,
+      // and Turboshaft has no Word8/Word16 RegisterRepresentation.
+      rep = MachineRepresentation::kWord32;
     }
     MachineType machine_type(rep, DeoptValueSemanticOf(type));
     DCHECK_IMPLIES(
@@ -2004,7 +2014,7 @@ class RepresentationSelector {
           CheckedUseInfoAsWord32FromHint(hint, kIdentifyZeros);
       if (truncation.IsUsedAsWord32() && !truncation.check_safe_integer()) {
         VisitBinop<T>(node, lhs_use, rhs_use, MachineRepresentation::kWord32);
-        if (lower<T>()) DeferReplacement(node, lowering->Int32Mod(node));
+        if (lower<T>()) ReplaceWithValueNode(node, lowering->Int32Mod(node));
       } else if (BothInputsAre(node, Type::Unsigned32OrMinusZeroOrNaN())) {
         Type const restriction =
             truncation.IdentifiesZeroAndMinusZero() &&
@@ -2164,6 +2174,7 @@ class RepresentationSelector {
                                         CFunctionInfo::Int64Representation repr,
                                         FeedbackSource const& feedback) {
     uint8_t flags = uint8_t(type.GetFlags());
+    START_ALLOW_USE_DEPRECATED()
     if (flags & uint8_t(CTypeInfo::Flags::kEnforceRangeBit) ||
         flags & uint8_t(CTypeInfo::Flags::kClampBit)) {
       DCHECK(repr != CFunctionInfo::Int64Representation::kBigInt);
@@ -2174,6 +2185,7 @@ class RepresentationSelector {
       // an `int32_t`.
       return UseInfo::CheckedNumberAsFloat64(kIdentifyZeros, feedback);
     }
+    END_ALLOW_USE_DEPRECATED()
     switch (type.GetType()) {
       case CTypeInfo::Type::kVoid:
       case CTypeInfo::Type::kUint8:
@@ -3119,7 +3131,9 @@ class RepresentationSelector {
           if (truncation.IsUsedAsWord32() && !truncation.check_safe_integer()) {
             VisitBinop<T>(node, CheckedUseInfoAsWord32FromHint(hint),
                           MachineRepresentation::kWord32);
-            if (lower<T>()) DeferReplacement(node, lowering->Int32Div(node));
+            if (lower<T>()) {
+              ReplaceWithValueNode(node, lowering->Int32Div(node));
+            }
             return;
           } else if (hint != NumberOperationHint::kSignedSmallInputs) {
             VisitBinop<T>(node, CheckedUseInfoAsWord32FromHint(hint),
@@ -5025,6 +5039,9 @@ class RepresentationSelector {
       case IrOpcode::kMajorGCForCompilerTesting:
         ProcessRemainingInputs<T>(node, 0);
         return SetOutput<T>(node, MachineRepresentation::kTagged);
+      case IrOpcode::kRetain:
+        return VisitUnop<T>(node, UseInfo::AnyTagged(),
+                            MachineRepresentation::kNone);
       case IrOpcode::kStaticAssert:
         DCHECK(TypeOf(node->InputAt(0)).Is(Type::Boolean()));
         return VisitUnop<T>(node, UseInfo::Bool(),
@@ -5724,7 +5741,7 @@ Node* SimplifiedLowering::Int32Div(Node* const node) {
   if (m.right().Is(-1)) {
     return graph()->NewNode(machine()->Int32Sub(), zero, lhs);
   } else if (m.right().Is(0)) {
-    return rhs;
+    return zero;
   } else if (machine()->Int32DivIsSafe() || m.right().HasResolvedValue()) {
     return graph()->NewNode(machine()->Int32Div(), lhs, rhs, graph()->start());
   }

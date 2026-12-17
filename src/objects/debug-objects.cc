@@ -36,30 +36,33 @@ void DebugInfo::SetDebugExecutionMode(ExecutionMode value) {
 }
 
 void DebugInfo::ClearBreakInfo(Isolate* isolate) {
-  if (HasInstrumentedBytecodeArray()) {
+  const bool keep_for_side_effect_check =
+      HasInstrumentedBytecodeArray() && DebugExecutionMode() == kSideEffects;
+  if (HasInstrumentedBytecodeArray() && !keep_for_side_effect_check) {
     // If the function is currently running on the stack, we need to update the
     // bytecode pointers on the stack so they point to the original
     // BytecodeArray before releasing that BytecodeArray from this DebugInfo.
     // Otherwise, it could be flushed and cause problems on resume. See v8:9067.
     {
       RedirectActiveFunctions redirect_visitor(
-          isolate, shared(),
-          RedirectActiveFunctions::Mode::kUseOriginalBytecode);
+          isolate, this, RedirectActiveFunctions::Mode::kUseOriginalBytecode);
       redirect_visitor.VisitThread(isolate, isolate->thread_local_top());
       isolate->thread_manager()->IterateArchivedThreads(&redirect_visitor);
     }
 
-    SharedFunctionInfo::UninstallDebugBytecode(shared(), isolate);
+    SharedFunctionInfo::UninstallDebugBytecode(this, isolate);
   }
   set_break_points(ReadOnlyRoots(isolate).empty_fixed_array());
 
   Flags new_flags = flags(kRelaxedLoad)
                         .with_has_break_info(false)
-                        .with_prepared_for_debug_execution(false)
                         .with_break_at_entry(false)
                         .with_can_break_at_entry(false)
-                        .with_debug_execution_mode(false)
                         .with_deoptimized_for_break_info(false);
+  if (!keep_for_side_effect_check) {
+    new_flags = new_flags.with_prepared_for_debug_execution(false)
+                    .with_debug_execution_mode(false);
+  }
   set_flags(new_flags, kRelaxedStore);
 }
 

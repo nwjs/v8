@@ -11,6 +11,7 @@
 #include "src/execution/frame-constants.h"
 #include "src/execution/frames.h"
 #include "src/execution/isolate-utils.h"
+#include "src/objects/contexts.h"
 #include "src/objects/scope-info.h"
 #include "src/objects/string-inl.h"
 #include "src/roots/roots.h"
@@ -602,6 +603,61 @@ class AddInfoVisitor : public TqObjectVisitor {
     }
   }
 
+  void VisitContext(const TqContext* object) override {
+    auto map_ptr = object->GetMapValue(accessor_);
+    if (map_ptr.validity != d::MemoryAccessResult::kOk) {
+      return;
+    }
+    DCHECK(!v8::internal::MapWord::IsPacked(map_ptr.value));
+
+    bool is_native_context = false;
+    auto instance_type = TqMap(map_ptr.value).GetInstanceTypeValue(accessor_);
+    if (instance_type.validity == d::MemoryAccessResult::kOk) {
+      is_native_context = instance_type.value == i::NATIVE_CONTEXT_TYPE;
+    } else {
+      KnownInstanceType known_map_type =
+          FindKnownMapInstanceTypes(map_ptr.value, heap_addresses_);
+      is_native_context =
+          known_map_type.confidence == KnownInstanceType::Confidence::kHigh &&
+          known_map_type.types.size() == 1 &&
+          known_map_type.types[0] == i::NATIVE_CONTEXT_TYPE;
+    }
+    if (!is_native_context) {
+      return;
+    }
+
+    auto length_smi = object->GetLengthValue(accessor_);
+    if (length_smi.validity != d::MemoryAccessResult::kOk) {
+      return;
+    }
+    int32_t length = i::PlatformSmiTagging::SmiToInt(length_smi.value);
+    if (length <= i::Context::LAST_EMBEDDER_DATA_INDEX) {
+      return;
+    }
+
+    // NativeContext stores inline EmbedderDataSlots starting at
+    // FIRST_EMBEDDER_DATA_INDEX, which include untagged CppHeapPointer_t
+    // words. Truncate "elements" to the header slots before them and expose
+    // the trailing tagged slots separately.
+    properties_.push_back(std::make_unique<ObjectProperty>(
+        "elements", kObjectAsStoredInHeap, object->GetElementsAddress(),
+        i::Context::FIRST_EMBEDDER_DATA_INDEX, i::kTaggedSize,
+        std::vector<std::unique_ptr<StructProperty>>(),
+        d::PropertyKind::kArrayOfKnownSize));
+
+    constexpr int kAfterEmbedderIndex =
+        i::Context::LAST_EMBEDDER_DATA_INDEX + 1;
+    int num_tail_elements = length - kAfterEmbedderIndex;
+    if (num_tail_elements > 0) {
+      properties_.push_back(std::make_unique<ObjectProperty>(
+          "native_context_elements", kObjectAsStoredInHeap,
+          object->GetElementsAddress() + kAfterEmbedderIndex * i::kTaggedSize,
+          num_tail_elements, i::kTaggedSize,
+          std::vector<std::unique_ptr<StructProperty>>(),
+          d::PropertyKind::kArrayOfKnownSize));
+    }
+  }
+
  private:
   AddInfoVisitor(d::MemoryAccessor accessor,
                  const d::HeapAddresses& heap_addresses)
@@ -702,7 +758,7 @@ uintptr_t FirstPageFromRoot(uintptr_t isolate_address,
     return 0;
   }
   if (lookup(MemoryChunk::AddressToOffset(address)) != name) return 0;
-  return MemoryChunk::FromAddress(address)->address();
+  return MemoryChunk::BaseAddress(address);
 }
 
 // Fill heap_addresses with info about first pages using the roots table
@@ -752,6 +808,19 @@ std::unique_ptr<ObjectPropertiesResult> GetHeapObjectPropertiesMaybeCompressed(
   if (any_uncompressed_ptr == 0) {
     any_uncompressed_ptr = heap_addresses.read_only_space_first_page;
   }
+  if (any_uncompressed_ptr == 0 && heap_addresses.isolate != 0) {
+    FillHeapAddressesWithIsolate(&heap_addresses, memory_accessor);
+    any_uncompressed_ptr = heap_addresses.read_only_space_first_page != 0
+                               ? heap_addresses.read_only_space_first_page
+                               : heap_addresses.old_space_first_page;
+  }
+  if (any_uncompressed_ptr == 0) {
+    // We can't figure out the heap range. Just check for known objects.
+    std::string brief = FindKnownObject(address, heap_addresses);
+    brief = AppendAddressAndType(brief, address, kTaggedValue);
+    return std::make_unique<ObjectPropertiesResult>(
+        d::TypeCheckResult::kUnableToDecompress, brief, kTaggedValue);
+  }
 #ifdef V8_COMPRESS_POINTERS
   Address base =
       V8HeapCompressionScheme::GetPtrComprCageBaseAddress(any_uncompressed_ptr);
@@ -762,13 +831,6 @@ std::unique_ptr<ObjectPropertiesResult> GetHeapObjectPropertiesMaybeCompressed(
   FillInUnknownHeapAddresses(&heap_addresses, any_uncompressed_ptr);
   if (heap_addresses.isolate != 0) {
     FillHeapAddressesWithIsolate(&heap_addresses, memory_accessor);
-  }
-  if (any_uncompressed_ptr == 0) {
-    // We can't figure out the heap range. Just check for known objects.
-    std::string brief = FindKnownObject(address, heap_addresses);
-    brief = AppendAddressAndType(brief, address, kTaggedValue);
-    return std::make_unique<ObjectPropertiesResult>(
-        d::TypeCheckResult::kUnableToDecompress, brief, kTaggedValue);
   }
 
   address = EnsureDecompressed(address, any_uncompressed_ptr);

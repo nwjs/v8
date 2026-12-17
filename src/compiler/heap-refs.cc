@@ -6,6 +6,7 @@
 
 #include <optional>
 
+#include "include/v8-fast-api-calls.h"
 #include "src/base/logging.h"
 #include "src/base/sanitizer/tsan.h"
 #include "src/common/globals.h"
@@ -22,7 +23,6 @@
 #include <algorithm>
 #endif
 
-#include "src/api/api-inl.h"
 #include "src/codegen/pending-optimization-table.h"
 #include "src/common/assert-scope.h"
 #include "src/compiler/compilation-dependencies.h"
@@ -387,6 +387,9 @@ std::optional<Tagged<Object>> GetOwnFastConstantDataPropertyFromHeap(
         return {};
       }
     }
+    // {constant} needs to pass the gc predicate before we can introspect on it.
+    if (broker->ObjectMayBeUninitialized(constant.value())) return {};
+
     // We might read the uninitialized sentinel, if we race with the main
     // thread adding a new property to the object (having set the map, but not
     // yet initialised the property value). Since this is a tight race, it won't
@@ -399,9 +402,6 @@ std::optional<Tagged<Object>> GetOwnFastConstantDataPropertyFromHeap(
       TRACE_BROKER_MISSING(broker, "Read uninitialized property.");
       return {};
     }
-
-    // {constant} needs to pass the gc predicate before we can introspect on it.
-    if (broker->ObjectMayBeUninitialized(constant.value())) return {};
 
     // Ensure that {constant} matches the {representation} we expect for the
     // field.
@@ -1140,11 +1140,16 @@ class JSGlobalProxyData : public JSObjectData {
 HEAP_BROKER_OBJECT_LIST(DEFINE_IS)
 #undef DEFINE_IS
 
-#define DEFINE_AS(Name)                              \
-  Name##Data* ObjectData::As##Name() {               \
-    CHECK(Is##Name());                               \
-    CHECK(kind_ == kBackgroundSerializedHeapObject); \
-    return static_cast<Name##Data*>(this);           \
+#define DEFINE_AS(Name)                                                  \
+  Name##Data* ObjectData::As##Name() {                                   \
+    CHECK_EQ(kind_, kBackgroundSerializedHeapObject);                    \
+    auto* ho_data = static_cast<HeapObjectData*>(this);                  \
+    /* Guard against partially-constructed HeapObjectData during */      \
+    /* corrupted recursive serialization (see crbug.com/379985068). */   \
+    CHECK_NOT_NULL(ho_data->map());                                      \
+    CHECK(InstanceTypeChecker::Is##Name(ho_data->data_instance_type())); \
+    DCHECK(Is##Name());                                                  \
+    return static_cast<Name##Data*>(this);                               \
   }
 HEAP_BROKER_BACKGROUND_SERIALIZED_OBJECT_LIST(DEFINE_AS)
 #undef DEFINE_AS
@@ -1316,9 +1321,9 @@ int ObjectRef::AsSmi() const {
   return Cast<Smi>(*object()).value();
 }
 
-#define DEF_TESTER(Type, ...)                        \
-  bool MapRef::Is##Type##Map() const {               \
-    return InstanceTypeChecker::Is##Type(*object()); \
+#define DEF_TESTER(Type, ...)                              \
+  bool MapRef::Is##Type##Map() const {                     \
+    return InstanceTypeChecker::Is##Type(instance_type()); \
   }
 INSTANCE_TYPE_CHECKERS(DEF_TESTER)
 #undef DEF_TESTER
@@ -1849,7 +1854,7 @@ HEAP_ACCESSOR_B(Map, bit_field, is_undetectable, Map::Bits1::IsUndetectableBit)
 BIMODAL_ACCESSOR_C(Map, int, instance_size)
 HEAP_ACCESSOR_C(Map, FieldStorageLocation, NextFreeFieldStorageLocation)
 BIMODAL_ACCESSOR_C(Map, int, UnusedPropertyFields)
-HEAP_ACCESSOR_C(Map, InstanceType, instance_type)
+BIMODAL_ACCESSOR_C(Map, InstanceType, instance_type)
 BIMODAL_ACCESSOR_C(Map, bool, is_abandoned_prototype_map)
 
 int ObjectBoilerplateDescriptionRef::boilerplate_properties_count() const {
@@ -2095,7 +2100,7 @@ ElementsKind JSTypedArrayRef::elements_kind(JSHeapBroker* broker) const {
 HeapObjectRef JSTypedArrayRef::buffer(JSHeapBroker* broker) const {
   CHECK(!is_on_heap());
   // Immutable after initialization.
-  return MakeRef<HeapObject>(broker, object()->buffer());
+  return MakeRefAssumeMemoryFence<HeapObject>(broker, object()->buffer());
 }
 
 void* JSTypedArrayRef::data_ptr() const {
@@ -2472,6 +2477,39 @@ OptionalObjectRef JSArrayRef::GetOwnCowElement(JSHeapBroker* broker,
   return TryMakeRef(broker, result.value());
 }
 
+Module::Status ModuleRef::status() const {
+  // A relaxed load is enough: the status only moves forward, so a stale value
+  // only makes the compiler more conservative. Callers check the state they
+  // depend on (e.g. export cells for TDZ holes) themselves.
+  return object()->status(kRelaxedLoad);
+}
+
+bool ModuleRef::IsSCCEvaluatedSuccessfully() const {
+  // This reads the module's and its cycle root's status concurrently to the
+  // main thread. That is fine: the state is final, and a stale read only makes
+  // the compiler more conservative.
+  return object()->IsSCCEvaluatedSuccessfully();
+}
+
+OptionalCellRef ModuleRef::LookupExportCell(JSHeapBroker* broker,
+                                            NameRef name) const {
+  // Until the module's first namespace is created, the main thread may still
+  // add the star exports to the table (possibly replacing it). Once the
+  // exports are finalized, the table no longer changes and the acquire load in
+  // ExportsFinalized orders the plain read below after the last write to it.
+  if (!object()->ExportsFinalized(kAcquireLoad)) return {};
+  // Property names reaching the compiler are internalized, so their hash is
+  // already computed.
+  DCHECK(name.IsUniqueName());
+  Tagged<Object> entry =
+      object()->exports()->Lookup(name.object(), name.object()->hash());
+  // Once exports are finalized (and status == kEvaluated), FinishInstantiate
+  // has already replaced every SourceTextModuleInfoEntry in exports() with a
+  // Cell, so entry can only be the_hole or a Cell.
+  if (i::IsTheHole(entry)) return {};
+  return TryMakeRef(broker, Cast<Cell>(entry));
+}
+
 OptionalCellRef SourceTextModuleRef::GetCell(JSHeapBroker* broker,
                                              int cell_index) const {
   return TryMakeRef(broker, object()->GetCell(cell_index));
@@ -2733,6 +2771,40 @@ int SharedFunctionInfoRef::
 int SharedFunctionInfoRef::
     internal_formal_parameter_count_without_receiver_deprecated() const {
   return object()->internal_formal_parameter_count_without_receiver();
+}
+
+OptionalModuleRef MapRef::GetNamespaceModule(JSHeapBroker* broker) const {
+  InstanceType type = instance_type();
+  if (type != JS_MODULE_NAMESPACE_TYPE &&
+      type != JS_DEFERRED_MODULE_NAMESPACE_TYPE) {
+    return {};
+  }
+  // On non-prototype maps the prototype_info field aliases the transitions.
+  if (!is_prototype_map()) return {};
+  Tagged<Object> maybe_proto_info = object()->prototype_info(kAcquireLoad);
+  Tagged<PrototypeInfo> proto_info;
+  // Private fields can still be added to a namespace (see
+  // --js-nonextensible-applies-to-private). When the namespace migrates to a
+  // new map because of that, the PrototypeInfo moves along and the old map's
+  // field is reset to Smi::zero().
+  // TODO(caiolima): Once --js-nonextensible-applies-to-private ships, we might
+  // be able to assume that namespace maps never migrate. If so, replace the
+  // bailout below with a CHECK.
+  if (!TryCast<PrototypeInfo>(maybe_proto_info, &proto_info)) return {};
+  // JSModuleNamespace creation stores the back pointer in the PrototypeInfo
+  // before the namespace is returned, and it is never cleared afterwards.
+  // However, once the namespace migrated away from this map, a stale map can
+  // later get a fresh PrototypeInfo (e.g. via
+  // Map::GetOrCreatePrototypeChainValidityCell), whose module_namespace is
+  // undefined.
+  Tagged<JSModuleNamespace> module_namespace;
+  if (!TryCast<JSModuleNamespace>(proto_info->module_namespace(kAcquireLoad),
+                                  &module_namespace)) {
+    return {};
+  }
+  // A namespace's module is set at creation, before the namespace is
+  // published, and never changes afterwards.
+  return TryMakeRef(broker, module_namespace->module());
 }
 
 OptionalMapRef JSObjectRef::GetObjectCreateMap(JSHeapBroker* broker) const {

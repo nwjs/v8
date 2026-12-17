@@ -232,7 +232,7 @@ int LiftoffAssembler::PrepareStackFrame() {
   return offset;
 }
 
-void LiftoffAssembler::CallFrameSetupStub(int declared_function_index) {
+void LiftoffAssembler::CallFrameSetupStub(int defined_function_index) {
 // The standard library used by gcc tryjobs does not consider `std::find` to be
 // `constexpr`, so wrap it in a `#ifdef __clang__` block.
 #ifdef __clang__
@@ -243,7 +243,7 @@ void LiftoffAssembler::CallFrameSetupStub(int declared_function_index) {
 #endif
 
   LoadConstant(LiftoffRegister(kLiftoffFrameSetupFunctionReg),
-               WasmValue(declared_function_index));
+               WasmValue(defined_function_index));
   CallBuiltin(Builtin::kWasmLiftoffFrameSetup);
 }
 
@@ -326,18 +326,13 @@ void LiftoffAssembler::PatchPrepareStackFrame(
   patching_assembler.Nop(liftoff::kSubSpSize - patching_assembler.pc_offset());
 
   // If the frame is bigger than the stack, we throw the stack overflow
-  // exception unconditionally. Thereby we can avoid the integer overflow
-  // check in the condition code.
+  // exception unconditionally. Otherwise check that at least {max_stack_space}
+  // bytes remain between {esp} and the real stack limit without 32-bit
+  // underflow.
   RecordComment("OOL: stack check for large frame");
   Label continuation;
   if (max_stack_space < v8_flags.stack_size * 1024) {
-    // We do not have a scratch register, so pick any and push it first.
-    Register stack_limit = eax;
-    push(stack_limit);
-    mov(stack_limit, esp);
-    sub(stack_limit, Immediate(max_stack_space));
-    CompareStackLimit(stack_limit, StackLimitKind::kRealStackLimit);
-    pop(stack_limit);
+    CompareRealStackLimit(max_stack_space);
     j(above_equal, &continuation, Label::kNear);
   }
 
@@ -401,7 +396,7 @@ bool LiftoffAssembler::NeedsAlignment(ValueKind kind) {
   return is_reference(kind);
 }
 
-void LiftoffAssembler::CheckTierUp(int declared_func_index, int budget_used,
+void LiftoffAssembler::CheckTierUp(int defined_func_index, int budget_used,
                                    Label* ool_label,
                                    const FreezeCacheState& frozen) {
   {
@@ -418,7 +413,7 @@ void LiftoffAssembler::CheckTierUp(int declared_func_index, int budget_used,
         FieldOperand(instance_data,
                      WasmTrustedInstanceData::kTieringBudgetArrayOffset));
 
-    int array_offset = kInt32Size * declared_func_index;
+    int array_offset = kInt32Size * defined_func_index;
     sub(Operand{budget_array, array_offset}, Immediate(budget_used));
   }
   j(negative, ool_label);
@@ -5301,6 +5296,7 @@ void LiftoffAssembler::TailCallIndirect(
 }
 
 void LiftoffAssembler::CallBuiltin(Builtin builtin) {
+  DCHECK(!Builtins::BypassesReturnAddressPrediction(builtin));
   // A direct call to a builtin. Just encode the builtin index. This will be
   // patched at relocation.
   wasm_call(static_cast<Address>(builtin), RelocInfo::WASM_STUB_CALL);
